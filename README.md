@@ -22,6 +22,7 @@
 | [docker-workflow.md](docs/docker-workflow.md) | **Docker开发工作流程** ⭐ |
 | [03-sdk-analysis.md](docs/03-sdk-analysis.md) | ARMINO SDK分析 |
 | [04-soc-port.md](docs/04-soc-port.md) | SoC级移植 |
+| [09-next-steps-soc.md](docs/09-next-steps-soc.md) | **SoC移植后续步骤** ⭐ 新增 |
 | [05-board-port.md](docs/05-board-port.md) | 开发板移植 |
 | [06-peripheral-drivers.md](docs/06-peripheral-drivers.md) | 外设驱动开发 |
 | [07-testing.md](docs/07-testing.md) | 测试验证 |
@@ -29,12 +30,18 @@
 
 ## 移植进度
 
-### 第一阶段：基础移植 ⏳
-- [ ] SoC架构支持
-- [ ] 启动代码
-- [ ] 内存布局
-- [ ] 中断系统
-- [ ] 基础时钟
+### 第一阶段：基础移植 🔄 (进行中)
+- [x] SoC目录结构创建
+- [x] Kconfig配置
+- [x] CMakeLists.txt
+- [x] soc.h头文件
+- [x] 链接脚本
+- [x] soc.c初始化代码
+- [x] startup.c启动代码
+- [ ] irq.c中断处理
+- [ ] clock.c时钟配置
+- [ ] 内存布局完善
+- [ ] 中断系统配置
 
 ### 第二阶段：开发板支持 📋
 - [ ] 开发板定义
