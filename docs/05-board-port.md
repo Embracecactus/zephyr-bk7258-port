@@ -14,13 +14,14 @@
 
 ## 目录结构
 
+> **重要**：开发板必须按**厂商**组织，使用芯片厂商 `beken`
+
 ```
-zephyr/boards/arm/tuya_t5_e1_ipex/
+zephyr/boards/beken/tuya_t5_e1_ipex/
 ├── board.c
 ├── board.yaml
-├── CMakeLists.txt
-├── Kconfig
-├── Kconfig.board
+├── board.cmake
+├── Kconfig.tuya_t5_e1_ipex
 ├── Kconfig.defconfig
 ├── doc/
 │   └── tuya_t5_e1_ipex.rst
@@ -33,7 +34,7 @@ zephyr/boards/arm/tuya_t5_e1_ipex/
 
 ## 1. 开发板配置
 
-### `Kconfig.board`
+### `Kconfig.tuya_t5_e1_ipex`（注意命名！）
 
 ```kconfig
 # Copyright (c) 2026 BK7258 Zephyr Port Contributors
@@ -41,7 +42,7 @@ zephyr/boards/arm/tuya_t5_e1_ipex/
 
 config BOARD_TUYA_T5_E1_IPEX
     bool "Tuya T5-E1-IPEX Module"
-    depends on SOC_ARM_ARM_BEKEN_BK7258
+    depends on SOC_SERIES_BEKEN_BK7258
     select SOC_PART_NUMBER_BK7258
 ```
 
@@ -231,7 +232,7 @@ SYS_INIT(tuya_t5_e1_ipex_init, POST_KERNEL, CONFIG_KERNEL_INIT_PRIORITY_DEFAULT)
 
 ## 4. 默认配置
 
-创建 `boards/arm/tuya_t5_e1_ipex/tuya_t5_e1_ipex_defconfig`：
+创建 `boards/beken/tuya_t5_e1_ipex/tuya_t5_e1_ipex_defconfig`：
 
 ```conf
 # Tuya T5-E1-IPEX 配置
@@ -265,12 +266,11 @@ CONFIG_SPI=y
 
 ## 5. 构建支持
 
-### `CMakeLists.txt`
+### `board.cmake`
 
 ```cmake
 # SPDX-License-Identifier: Apache-2.0
 
-board_set_uf2_family(tuya_t5_e1_ipex)
 board_set_flashinfo(tuya_t5_e1_ipex
     FLASH_ID "BK7258"
     FLASH_SIZE 4096

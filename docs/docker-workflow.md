@@ -89,14 +89,14 @@ ls /workspace/bk_idk/middleware/soc/bk7258/
 # 在Zephyr工作空间中添加BK7258支持
 cd /workspace/zephyr-workspace
 
-# 创建SoC目录
-mkdir -p zephyr/soc/arm/arm/beken_bk7258
+# 创建SoC目录（使用厂商名称）
+mkdir -p zephyr/soc/beken/bk7258
 
-# 创建开发板目录
-mkdir -p boards/arm/tuya_t5_e1_ipex
+# 创建开发板目录（使用厂商名称）
+mkdir -p boards/beken/tuya_t5_e1_ipex
 
 # 编辑文件
-vim zephyr/soc/arm/arm/beken_bk7258/Kconfig
+vim zephyr/soc/beken/bk7258/Kconfig
 ```
 
 ### 4. 编译测试
@@ -119,7 +119,7 @@ west build -b tuya_t5_e1_ipex samples/hello_world
 
 ```bash
 # 在容器内使用vim/nano
-vim /workspace/zephyr-workspace/zephyr/soc/arm/arm/beken_bk7258/Kconfig
+vim /workspace/zephyr-workspace/zephyr/soc/beken/bk7258/Kconfig
 ```
 
 ### 方式2: 宿主机编辑（推荐）
@@ -150,7 +150,7 @@ docker-compose logs -f
 
 ```bash
 # 从容器复制文件到宿主机
-docker cp zephyr-bk7258:/workspace/zephyr-workspace/zephyr/soc/arm/arm/beken_bk7258/Kconfig \
+docker cp zephyr-bk7258:/workspace/zephyr-workspace/zephyr/soc/beken/bk7258/Kconfig \
           /home/lijian/project/backup/
 
 # 从宿主机复制文件到容器

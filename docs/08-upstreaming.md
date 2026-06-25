@@ -37,8 +37,8 @@
 
 ```
 zephyr/
-├── soc/arm/arm/becon_bk7258/    # SoC支持
-├── boards/arm/tuya_t5_e1_ipex/  # 开发板支持
+├── soc/beken/bk7258/        # SoC支持
+├── boards/beken/tuya_t5_e1_ipex/ # 开发板支持
 ├── drivers/
 │   ├── serial/uart_beken_bk7258.c
 │   ├── gpio/gpio_beken_bk7258.c
@@ -53,16 +53,16 @@ zephyr/
 
 ```
 archs/arm/Kconfig              → 添加BK7258架构
-soc/arm/arm/Kconfig            → 添加SoC选择
+soc/beken/Kconfig              → 添加SoC选择
 drivers/serial/Kconfig         → 添加UART驱动
-boards/arm/Kconfig             → 添加开发板
+# boards/ 不需要手动修改，使用自动发现
 ```
 
 ### 3. 文档要求
 
 #### SoC文档
 
-创建 `soc/arm/arm/becon_bk7258/doc/bk7258.rst`:
+创建 `soc/beken/bk7258/doc/bk7258.rst`:
 
 ```rst
 .. _bk7258:
@@ -112,7 +112,7 @@ References
 
 #### 开发板文档
 
-创建 `boards/arm/tuya_t5_e1_ipex/doc/index.rst`:
+创建 `boards/beken/tuya_t5_e1_ipex/doc/index.rst`:
 
 ```rst
 .. _tuya_t5_e1_ipex:
@@ -242,7 +242,8 @@ main
 git checkout -b soc/bk7258
 
 # 2. 开发和提交
-git add soc/arm/arm/becon_bk7258/
+git add soc/beken/bk7258/
+git add boards/beken/tuya_t5_e1_ipex/
 git commit -s -m "soc: arm: add BK7258 SoC support"
 
 # 3. 推送到fork

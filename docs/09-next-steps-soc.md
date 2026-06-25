@@ -17,7 +17,7 @@
 #### 创建基础irq.c
 
 ```bash
-cd /workspace/zephyr-workspace/zephyr/soc/arm/arm/becon_bk7258/src
+cd /workspace/zephyr-workspace/zephyr/soc/beken/bk7258/src
 
 cat > irq.c << 'EOF'
 /*
@@ -65,7 +65,7 @@ ls /workspace/bk_idk/middleware/soc/bk7258/hal/
 #### 创建clock.c
 
 ```bash
-cd /workspace/zephyr-workspace/zephyr/soc/arm/arm/becon_bk7258/src
+cd /workspace/zephyr-workspace/zephyr/soc/beken/bk7258/src
 
 cat > clock.c << 'EOF'
 /*
@@ -96,46 +96,46 @@ EOF
 #### 添加SoC到Kconfig树
 
 ```bash
-cd /workspace/zephyr-workspace/zephyr/soc/arm/arm
-
-# 编辑Kconfig文件，添加BK7258
+# 在soc/Kconfig中添加beken厂商
+cd /workspace/zephyr-workspace/zephyr/soc
 cat >> Kconfig << 'EOF'
 
-source "soc/arm/arm/becon_bk7258/Kconfig"
+source "soc/beken/Kconfig"
 EOF
-```
 
-#### 更新SoC系列Kconfig
+# 创建beken厂商Kconfig
+mkdir -p beken
+cat > beken/Kconfig << 'EOF'
+# SPDX-License-Identifier: Apache-2.0
 
-```bash
-cd /workspace/zephyr-workspace/zephyr/soc/arm
-
-# 可能需要在Kconfig.soc中添加系列定义
-cat Kconfig.soc | grep -E "(ARM|SERIES)"
+source "soc/beken/bk7258/Kconfig"
+EOF
 ```
 
 ### 4. 创建临时开发板定义（用于测试）
 
+> **重要**：Zephyr 开发板按**厂商**组织，不是按架构组织。
+
 为了测试SoC支持，需要创建一个临时开发板：
 
 ```bash
-cd /workspace/zephyr-workspace/zephyr/boards/arm
+cd /workspace/zephyr-workspace/zephyr/boards
 
-# 创建临时开发板目录
-mkdir -p bk7258_evb/{dts,doc}
+# 创建厂商目录（如果不存在）
+mkdir -p beken/bk7258_evb/{dts,doc}
 
-# 创建开发板Kconfig
-cat > bk7258_evb/Kconfig.board << 'EOF'
+# 创建开发板Kconfig.bk7258_evb（注意命名！）
+cat > beken/bk7258_evb/Kconfig.bk7258_evb << 'EOF'
 # Copyright (c) 2026 BK7258 Zephyr Port Contributors
 # SPDX-License-Identifier: Apache-2.0
 
 config BOARD_BK7258_EVB
     bool "BK7258 EVB"
-    depends on SOC_ARM_ARM_BEKEN_BK7258
+    depends on SOC_SERIES_BEKEN_BK7258
 EOF
 
 # 创建开发板defconfig
-cat > bk7258_evb/bk7258_evb_defconfig << 'EOF'
+cat > beken/bk7258_evb/bk7258_evb_defconfig << 'EOF'
 # BK7258 EVB 配置
 
 CONFIG_ARM=y
@@ -153,7 +153,7 @@ CONFIG_ISR_STACK_SIZE=2048
 EOF
 
 # 创建设备树文件
-cat > bk7258_evb/dts/bk7258_evb.dts << 'EOF'
+cat > beken/bk7258_evb/dts/bk7258_evb.dts << 'EOF'
 /dts-v1/;
 #include <arm/armv8-m.dtsi>
 
@@ -246,7 +246,7 @@ west build -b bk7258_evb
 
 ```bash
 cd /workspace/zephyr-workspace/zephyr
-git add soc/arm/arm/becon_bk7258/
-git add boards/arm/bk7258_evb/
+git add soc/beken/bk7258/
+git add boards/beken/bk7258_evb/
 git commit -s -m "soc: arm: add BK7258 SoC basic support"
 ```
