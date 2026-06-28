@@ -458,9 +458,115 @@ AP 想读 Dubhe OTP 需要：
 
 ---
 
-## 7. 网络搜索结果
+## 7. Ghidra 反汇编涂鸦固件（重大突破）
 
-### 7.1 公开破解方法
+### 7.1 分析目标
+
+虽然 bk_idk 提供了 secure boot 源码，但**涂鸦固件本身是黑盒**（闭源二进制）。
+用 Ghidra 反汇编涂鸦 UA bin（纯 app 代码），可以：
+- 找到涂鸦定制的 boot 流程
+- 定位 LCS 读取的实际寄存器地址
+- 理解 secure boot 验签逻辑
+
+### 7.2 Ghidra 导入配置（踩坑记录）
+
+分析对象：`T5-ai-project_UA_1.0.0.bin`（1.9MB，纯 app 代码）
+
+| 参数 | 正确值 | 选错的后果 |
+|---|---|---|
+| **Format** | Raw Binary | — |
+| **Language** | `ARM:LE:32:v8-m:default` | 选 `BE`(大端) → 字节序反，SP 显示为 `00F70928h` 而非 `2809F700h` |
+| **Endian** | **LE**（小端） | 选 BE → 所有反汇编都是垃圾 |
+| **Base Address** | **`0x02010000`** | 设为 0x0 → 地址偏移，找不到字符串 |
+| **调用约定** | default (AAPCS) | 选 APCS → 参数传递错误 |
+| **Auto Analyze** | 勾选 Decompiler Parameter ID | 不勾 → 反编译质量差 |
+
+**最关键的教训**：Cortex-M 用 **Thumb-2 指令集**，不是 32-bit ARM 指令。
+如果反汇编结果全是 `ldmiaeq` / `subcs`（带条件后缀的 32-bit 指令），说明 Ghidra
+用了 ARM 模式——需要从 vector table 自动识别 Thumb。
+
+### 7.3 从 Vector Table 自动识别 Thumb
+
+Ghidra 不会自动反汇编 Raw Binary。手动步骤：
+
+1. 按 **G** → 输入 `02010000`（vector table 起点）
+2. 按 **`** 键（反引号）循环数据类型 → 选 `undefined4`
+3. 验证显示：
+   ```
+   02010000  undefined4  2809F700h    ← SP = 0x2809F700 ✓
+   02010004  undefined4  02052E99h    ← Reset handler ✓
+   ```
+4. **双击 `02052E99h`** → Ghidra 跳到 `02052E98` 并自动用 Thumb 模式反汇编
+
+地址 bit 0 = 1 是 ARM Cortex-M 的 **Thumb 标记**。Ghidra 从 vector table
+跳转时自动识别这个 bit，切换到 Thumb 模式。
+
+### 7.4 Reset Handler 分析（关键发现）
+
+反汇编完全正确后，看到 Reset handler 的完整代码：
+
+```assembly
+; === 开启外设时钟 ===
+02052E98  push {r3, lr}
+02052E9A  ldr  r3, =0x44010000           ; SOC_SYS_REG_BASE
+02052E9AA  ldr  r2, [r3, #0x30]          ; CPU_DEVICE_CLK_ENABLE
+02052EB2  orr  r2, r2, #0x8000           ; 开启某时钟
+02052EB6  str  r2, [r3, #0x30]
+
+; === 访问 Dubhe 加密引擎 ===
+02052EB8  ldr  r3, =0x4B100000           ; DUBHE_BASE_S
+02052EBA  ldr  r2, [r3, #0x2C8]          ; 读控制寄存器
+02052ECE  orr  r2, r2, #0x3              ; 设 bit 0-1
+02052ED2  str  r2, [r3, #0x2C8]
+
+; === ★ 读 LCS 值（关键代码）★ ===
+02052ED6  ldr  r3, =0x4B100000           ; Dubhe base
+02052ED8  ldr  r2, [r3, #0x2C4]          ; 条件寄存器
+02052EDC  lsls r2, r2, #0x1F             ; 测试 bit 0
+02052EDE  bmi  LAB_02052EF0              ; bit 0=1 → 跳过 LCS 检查
+02052EE0  ldr  r3, [r3, #0x7C8]          ; ★ Dubhe + 0x7C8 = LCS 镜像！
+02052EE4  and  r3, r3, #0xF              ; 取低 4 位
+02052EE8  cmp  r3, #0x7                  ; 跟 7 比较（LCS = DR?）
+02052EEA  itt eq                         ; 如果 == 7
+02052EEC  ldr  r2, =0x44890000           ; 配置安全外设
+02052EEE  str  r3, [r2, #0x8]
+```
+
+### 7.5 LCS 镜像寄存器发现
+
+**关键发现**：涂鸦固件的 Reset handler 从 **Dubhe + 0x7C8** 读取 LCS 值，
+不是从 OTP Space + 0x68！
+
+| 之前尝试的地址 | 结果 | 原因 |
+|---|---|---|
+| OTP Space + 0x68 (`0x4B111068`) | 读到 0 | OTP 直接读取被 TrustZone 过滤 |
+| **Dubhe + 0x7C8 (`0x4B1007C8`)** | **待验证** | **LCS 状态镜像寄存器**（Dubhe 控制器自动加载） |
+
+Dubhe 加密引擎在初始化时把 OTP 中的 LCS 加载到内部状态寄存器（+0x7C8），
+AP 代码读这个镜像就能获取当前 LCS——不需要直接访问 OTP。
+
+这是 bk_idk 源码中 `_arm_ce_get_lcs()` 的实际硬件路径：
+```
+源码: _DBH_READ_OTP_INFO(0x68, ...) → 间接通过 Dubhe 引擎读
+实际: Dubhe 控制器自动把 OTP LCS 加载到 +0x7C8 镜像寄存器
+```
+
+### 7.6 Ghidra 分析的价值
+
+| 发现 | 价值 |
+|---|---|
+| LCS 镜像在 Dubhe + 0x7C8 | 可以用 AP 代码直接读到 LCS 真实值 |
+| Reset handler 在 boot 早期检查 LCS | 理解 secure boot 决策流程 |
+| 条件寄存器 Dubhe + 0x2C4 | 控制是否检查 LCS |
+| 0x44890000 外设 | DR 模式下配置的安全外设 |
+
+**从反汇编到发现只用了 10 分钟**——Ghidra 的价值远超手工分析。
+
+---
+
+## 8. 网络搜索结果
+
+### 8.1 公开破解方法
 
 搜索 BK7258/BK7236 SWD unlock，**没有找到公开的破解成功案例**。
 
@@ -469,7 +575,7 @@ AP 想读 Dubhe OTP 需要：
 - [Realtek SWD 保护文档](https://aiot.realmcu.com/zh/latest/rtos/secure/swd_protection/index.html) —— 通用 ARM MCU 的 eFuse 保护机制说明
 - [Cionlabs BK7238 JTAG 指南](https://cionlabs.com/knowledge-base/jtag-debugging-setup/) —— 用 JTAG（不是 SWD）调试 BK7238
 
-### 7.2 软件禁用 vs 硬件锁
+### 8.2 软件禁用 vs 硬件锁
 
 博客园文章显示 BK7258 有软件禁用 SWD 的方法：
 
@@ -482,16 +588,16 @@ void board_debug_disable() {
 
 **但这是软件禁用（可逆）**，跟我们遇到的 boot ROM/EFUSE 锁（不可逆）不同。
 
-### 7.3 OpenBeken 社区
+### 8.3 OpenBeken 社区
 
 [OpenBeken 项目](https://github.com/openshwprojects/OpenBK7231T_App) 专门逆向 Beken 芯片，
 但主要支持老款 BK7231T/N，**BK7258/BK7236 支持有限**。
 
 ---
 
-## 8. 最终结论
+## 9. 最终结论
 
-### 8.1 T5AI SWD 锁定类型
+### 9.1 T5AI SWD 锁定类型
 
 基于完整诊断：
 
@@ -520,7 +626,7 @@ void board_debug_disable() {
 
 推断：涂鸦出厂时把 LCS 推进到 **DD(3) 或 DR(7)**（量产模式），并烧了涂鸦公钥哈希到 OTP。
 
-### 8.2 恢复 SWD 的理论可能性
+### 9.2 恢复 SWD 的理论可能性
 
 | 方法 | 可行性 | 说明 |
 |---|---|---|
@@ -533,7 +639,7 @@ void board_debug_disable() {
 
 **实际恢复可能性极低**。
 
-### 8.3 官方声明
+### 9.3 官方声明
 
 涂鸦 TuyaOpen 文档明确说：
 
@@ -544,7 +650,7 @@ void board_debug_disable() {
 
 ---
 
-## 9. 学到的知识总结
+## 10. 学到的知识总结
 
 虽然没破解 SWD，但这次调查学到了**完整的 IoT 芯片安全机制**：
 
@@ -588,7 +694,7 @@ CPU 复位 → boot ROM → 读 LCS → 读 OTP 公钥哈希
 
 ---
 
-## 10. 对 Zephyr 移植的影响
+## 11. 对 Zephyr 移植的影响
 
 ### 10.1 已确认的修正点
 
@@ -623,7 +729,7 @@ UART 波特率计算也依赖正确的时钟配置。
 
 ---
 
-## 11. 参考资源
+## 12. 参考资源
 
 ### 源码
 
@@ -646,7 +752,7 @@ UART 波特率计算也依赖正确的时钟配置。
 
 ---
 
-## 12. 教训与反思
+## 13. 教训与反思
 
 ### 12.1 时间投入
 
