@@ -640,7 +640,7 @@ void board_debug_disable() {
 
 ## 9. 最终结论（已更新）
 
-### 9.1 LCS 状态确认
+### 11.1 LCS 状态确认
 
 通过 Ghidra 反汇编找到 LCS 镜像寄存器（Dubhe+0x7C8），实际读取确认：
 
@@ -650,7 +650,7 @@ LCS = 1 = DM (Development Mode)
 
 **T5AI 开发板处于开发模式，不是量产模式。**
 
-### 9.2 重新理解 SWD 锁定
+### 11.2 重新理解 SWD 锁定
 
 基于完整诊断：
 
@@ -663,7 +663,7 @@ LCS = 1 = DM (Development Mode)
 
 **更新结论：SWD 不是永久锁死。LCS=DM 允许调试，只是被软件或时序问题阻止。**
 
-### 9.3 无签名镜像不跑的真正原因
+### 11.3 无签名镜像不跑的真正原因
 
 不是 secure boot 拒绝，而是 **镜像 header 格式不完整**：
 
@@ -675,7 +675,7 @@ LCS = 1 = DM (Development Mode)
 
 boot ROM 在 DM 模式下不验证签名，但**仍然校验 header 格式**。
 
-### 9.4 恢复 SWD / 运行自编镜像的可能性
+### 11.4 恢复 SWD / 运行自编镜像的可能性
 
 | 方法 | 可行性 | 说明 |
 |---|---|---|
@@ -687,54 +687,138 @@ boot ROM 在 DM 模式下不验证签名，但**仍然校验 header 格式**。
 
 **LCS=DM 意味着自编镜像和 SWD 调试都有恢复希望！**
 
-### 9.5 官方声明
+---
 
-涂鸦 TuyaOpen 文档明确说：
+## 10. 涂鸦 bootloader + Zephyr app 方案
 
-> 当前 TuyaOpen 支持的 IoT 和 AI+IoT 类芯片**不支持 J-Link 类调试工具**，
-> 统一采用串口日志方式进行调试。
+### 10.1 方案设计
 
-这是**设计决策**，不是 bug。
+基于 LCS=DM 的发现，设计了**涂鸦 bootloader + Zephyr app** 方案：
+
+```
+Flash 布局：
+  0x00000-0x0FFFF: 涂鸦 bootloader（从 QIO bin 提取，格式正确）
+  0x10000-0x209000: Zephyr app（magic @ offset 0x100，无 CRC 块化）
+```
+
+优势：
+- 不需要自己处理 bootloader 的复杂 header 格式
+- 涂鸦 bootloader 已知能跑（有正确 CRC 块化 + magic）
+- 只需让 Zephyr app 格式被 bootloader 接受
+
+### 10.2 UA bin 格式分析
+
+涂鸦 UA bin（纯 app）格式比 QIO bin（完整镜像）简单：
+
+| 特性 | QIO bin (bootloader) | UA bin (app) |
+|---|---|---|
+| magic 偏移 | 0x110（CRC 块化后） | **0x100**（无 CRC） |
+| CRC 块化 | ✅ 有（每 34 字节 + 2 CRC） | ❌ **无** |
+| 烧录地址 | 0x0 | **0x10000** |
+
+app 不需要 CRC 块化 → 打包脚本大大简化。
+
+### 10.3 Zephyr 链接地址修改
+
+从 `0x02000000`（Flash base）改为 `0x02010000`（app 地址）：
+
+```dts
+/* bk7258_evb.dts */
+flash0: flash@2010000 {
+    compatible = "soc-nv-flash";
+    reg = <0x02010000 0x003F0000>;    /* ~4 MB - 64K bootloader */
+};
+```
+
+来源：涂鸦串口 log `jump to 0x2010000`。
+
+### 10.4 烧录测试结果
+
+烧涂鸦 QIO bin 到 0x0 + Zephyr app 到 0x10000，串口输出：
+
+```
+sys_hal_early_init success              ← bootloader 初始化成功
+write 0x44820010=0x2c1b                 ← 配置 UART0
+use_apll_set_baudrate success           ← 波特率设置成功
+================
+CheckCRC ->fail ,Address = 0x00209000   ← ★ app CRC 校验失败！
+```
+
+### 10.5 CRC 失败分析
+
+bootloader 在校验 app 区域（0x10000-0x209000）的 CRC 时失败。
+
+原因：
+- 涂鸦原始 app 从 0x10000 到 0x209400（~2MB）
+- Zephyr app 只有 9KB（0x10000-0x12600）
+- 0x12600-0x209000 被擦除成 0xFF
+- bootloader 校验整个 app 范围的 CRC，数据不一致 → 失败
+
+### 10.6 当前进展与下一步
+
+```
+✅ 涂鸦 bootloader 能跑（详细 boot log）
+✅ bootloader 初始化硬件成功（UART、SPI、时钟）
+✅ bootloader 找到了 0x10000 处的 magic
+❌ bootloader app CRC 校验失败（最后障碍）
+```
+
+下一步方向（按优先级）：
+
+1. **Ghidra 分析 bootloader CRC 逻辑**
+   - 加载 QIO bin 0x0-0xFFFF 到 Ghidra
+   - 搜索 "CheckCRC" 字符串
+   - 找 CRC 校验代码，理解算法和存储位置
+   - 要么给 Zephyr 加正确 CRC，要么 patch bootloader 跳过
+
+2. **验证 CRC 范围**
+   - 分析 app header 是否有大小字段
+   - 可能 bootloader 读 header 里的 size，只校验实际大小
+
+3. **patch bootloader**
+   - 找到 CRC 失败的分支跳转
+   - 改成 always skip（跳过 CRC 失败处理）
+   - 需要重新计算 bootloader 自身的 CRC 块化
 
 ---
 
-## 10. 学到的知识总结
+## 11. 学到的知识总结
 
 虽然没破解 SWD，但这次调查学到了**完整的 IoT 芯片安全机制**：
 
-### 9.1 ARM TrustZone 安全架构
+### 11.1 ARM TrustZone 安全架构
 
 - **DAP / AHB-AP / CPU Debug Logic** 三层调试架构
 - DAP 通不代表能 halt CPU（调试逻辑可能被禁用）
 - Secure debug 需要证书认证
 
-### 9.2 一次性编程存储（OTP/EFUSE）
+### 11.2 一次性编程存储（OTP/EFUSE）
 
 - **传统 EFUSE**：小容量（32字节），存 MAC/calibration
 - **Dubhe OTP**：大容量（256字节），存密钥/LCS/哈希
 - 两者是**不同的硬件控制器**
 
-### 9.3 LCS 生命周期状态机
+### 11.3 LCS 生命周期状态机
 
 - **CM → DM → DD → DR** 单向递增
 - DM 模式可调试，DD/DR 模式锁死
 - 商业芯片防回退的核心机制
 
-### 9.4 Secure Boot 完整流程
+### 11.4 Secure Boot 完整流程
 
 ```
 CPU 复位 → boot ROM → 读 LCS → 读 OTP 公钥哈希
 → 验证镜像签名 → 跳转 app
 ```
 
-### 9.5 黑盒调试方法论
+### 11.5 黑盒调试方法论
 
 - **对比法**：涂鸦固件 vs bk_idk prebuilt，找 magic 位置差异
 - **排除法**：擦除 flash / 烧原版固件，逐层排除锁定来源
 - **源码对照**：bk_idk 提供完整 secure boot 源码，理解机制
 - **工具组合**：BKFIL（烧录）+ J-Link（SWD）+ 源码（机制）
 
-### 9.6 多核 SoC 架构
+### 11.6 多核 SoC 架构
 
 - T5AI 是**异构多核**：AP（UI）+ CP（WiFi/安全）
 - AP 和 CP 有不同的固件和库
@@ -742,7 +826,7 @@ CPU 复位 → boot ROM → 读 LCS → 读 OTP 公钥哈希
 
 ---
 
-## 11. 对 Zephyr 移植的影响
+## 12. 对 Zephyr 移植的影响
 
 ### 10.1 已确认的修正点
 
@@ -777,7 +861,7 @@ UART 波特率计算也依赖正确的时钟配置。
 
 ---
 
-## 12. 参考资源
+## 13. 参考资源
 
 ### 源码
 
@@ -800,7 +884,7 @@ UART 波特率计算也依赖正确的时钟配置。
 
 ---
 
-## 13. 教训与反思
+## 14. 教训与反思
 
 ### 12.1 时间投入
 
