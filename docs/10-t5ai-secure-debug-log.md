@@ -562,6 +562,49 @@ AP 代码读这个镜像就能获取当前 LCS——不需要直接访问 OTP。
 
 **从反汇编到发现只用了 10 分钟**——Ghidra 的价值远超手工分析。
 
+### 7.7 LCS 实际读取结果（颠覆性发现）
+
+在涂鸦固件 user_main 加代码读 Dubhe+0x7C8，串口实际输出：
+
+```
+=====LCS MIRROR=====
+Dubhe+0x7C8 = 0x00000001  & 0xF = 1
+DM (Development) - SWD should work!
+Dubhe+0x2C4 = 0x00000001  bit0 = 1
+=====END=====
+```
+
+**LCS = 1 = DM（Development Mode）！！！**
+
+这彻底推翻了第 9 章基于行为推断的"LCS > DM（量产模式）"结论。
+
+### 7.8 DM 模式下的重新理解
+
+| 现象 | 之前的推断 | DM 模式下的真实解释 |
+|---|---|---|
+| 无签名镜像不跑 | secure boot 拒绝 | ❌ **镜像 header 格式不完整** |
+| SWD halt 失败 | EFUSE 永久锁 | ❌ **可能是软件禁用或时序问题** |
+| 擦除 flash 后 SWD 不工作 | boot ROM 层锁 | ❌ **boot ROM 进入下载循环，SWD 时序冲突** |
+| 涂鸦签名固件能跑 | 有签名密钥 | ❌ **有完整 header 数据** |
+
+**DM 模式下 secure boot 可以 bypass，自编镜像理论上可以运行！**
+
+### 7.9 之前推断错误的原因
+
+第 9 章通过"4 个无签名固件都不跑"推断 LCS > DM，但忽略了第三种可能：
+
+```
+原因 A：secure boot 拒绝（签名验证失败）   ← 之前假设的
+原因 B：boot ROM 直接跳转失败              ← 没考虑
+原因 C：镜像 header 格式不完整              ← 真实原因
+```
+
+涂鸦固件在偏移 0x040-0x10F 有额外 header 数据（CRC、版本等），bk_idk 和 Zephyr
+都缺少这些数据。boot ROM 在 DM 模式下不验证签名，但**仍然校验 header 格式**——
+没有正确的 header 就不跳转。
+
+**教训：行为推断可能遗漏替代解释。只有读到实际寄存器值才能确认。**
+
 ---
 
 ## 8. 网络搜索结果
@@ -595,51 +638,56 @@ void board_debug_disable() {
 
 ---
 
-## 9. 最终结论
+## 9. 最终结论（已更新）
 
-### 9.1 T5AI SWD 锁定类型
+### 9.1 LCS 状态确认
+
+通过 Ghidra 反汇编找到 LCS 镜像寄存器（Dubhe+0x7C8），实际读取确认：
+
+```
+LCS = 1 = DM (Development Mode)
+```
+
+**T5AI 开发板处于开发模式，不是量产模式。**
+
+### 9.2 重新理解 SWD 锁定
 
 基于完整诊断：
 
-| 测试 | 结果 | 排除 |
+| 测试 | 结果 | DM 模式下的重新理解 |
 |---|---|---|
-| 擦除 flash 后 SWD 不工作 | 锁不在固件层 | ❌ 涂鸦固件禁用 |
-| 烧 bk_idk 原版 SWD 不工作 | 锁不在涂鸦层 | ❌ 涂鸦定制 |
-| SWD 物理层通 | 接线正确 | ❌ 硬件接线 |
-| CPU halt 失败 | 调试逻辑禁用 | ❌ 配置问题 |
+| 擦除 flash 后 SWD 不工作 | boot ROM 进入下载循环 | SWD 时序跟下载循环冲突 |
+| 烧 bk_idk 原版 SWD 不工作 | 固件可能禁用 SWD | bk_idk 可能有 board_debug_disable |
+| SWD 物理层通 | DAP 工作 | 硬件接线正确 |
+| CPU halt 失败 | 调试逻辑可能被软件禁用 | **不是永久锁，可能恢复** |
 
-**结论：T5AI 的 SWD 被 boot ROM 或 EFUSE 永久禁用**。
+**更新结论：SWD 不是永久锁死。LCS=DM 允许调试，只是被软件或时序问题阻止。**
 
-#### LCS 推断（无法直接读取，靠行为推断）
+### 9.3 无签名镜像不跑的真正原因
 
-虽然无法读取 LCS 寄存器真实值（TrustZone secure 过滤），但通过**5 个固件的行为对比**可以推断：
+不是 secure boot 拒绝，而是 **镜像 header 格式不完整**：
 
-| 固件 | 有签名？ | 能跑？ | 推断 |
-|---|---|---|---|
-| 涂鸦固件 | ✅ 涂鸦签的 | ✅ 跑（串口有输出） | 正常 |
-| bk_idk ab_bootloader | ❌ | ❌ 不出字 | 被拒 |
-| bk_idk normal_bootloader | ❌ | ❌ 不出字 | 被拒 |
-| Zephyr (magic 0x100) | ❌ | ❌ 不出字 | 被拒 |
-| Zephyr (magic 0x110) | ❌ | ❌ 不出字 | 被拒 |
+| 固件 | 0x040-0x10F 区域 | 能跑？ |
+|---|---|---|
+| 涂鸦固件 | ✅ 有完整 header（CRC、版本等） | ✅ 跑 |
+| bk_idk | ❌ 全 0 padding | ❌ 不跑 |
+| Zephyr | ❌ vector table 延续 | ❌ 不跑 |
 
-**4 个无签名固件全部不跑，只有涂鸦签名的固件能跑** → secure boot 强制开启。
+boot ROM 在 DM 模式下不验证签名，但**仍然校验 header 格式**。
 
-推断：涂鸦出厂时把 LCS 推进到 **DD(3) 或 DR(7)**（量产模式），并烧了涂鸦公钥哈希到 OTP。
-
-### 9.2 恢复 SWD 的理论可能性
+### 9.4 恢复 SWD / 运行自编镜像的可能性
 
 | 方法 | 可行性 | 说明 |
 |---|---|---|
-| 擦除 flash | ❌ | 已试，无效 |
-| 烧替代固件 | ❌ | 已试，无效 |
-| 改 EFUSE LCS 回退 | ❌ | LCS 单向，物理不可逆 |
-| Secure debug certificate | ⚠️ | 需要涂鸦私钥 |
-| 电压故障注入（Glitch） | 🔶 | 需要专业设备（ChipWhisperer 等） |
-| 芯片 decapping | 🔶 | 破坏性开片，读 mask ROM |
+| 补全 header 格式 | ✅ 高 | 分析涂鸦 header 数据，补到 Zephyr 打包 |
+| 找到 board_debug_disable 并绕过 | ✅ 高 | Ghidra 反汇编找 SWD 禁用代码 |
+| 修复 SWD 时序 | ⚠️ 中 | 用 connect under reset 抓住窗口 |
+| 擦除 flash | ❌ | boot ROM 进入下载循环 |
+| 改 EFUSE LCS | ❌ | LCS=DM 已经是最低调试模式，无法更好 |
 
-**实际恢复可能性极低**。
+**LCS=DM 意味着自编镜像和 SWD 调试都有恢复希望！**
 
-### 9.3 官方声明
+### 9.5 官方声明
 
 涂鸦 TuyaOpen 文档明确说：
 
