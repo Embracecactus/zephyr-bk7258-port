@@ -380,17 +380,69 @@ EFUSE_F_ADDR = 5 bit (掩码 0x1F，最大地址 31)
 
 **传统 EFUSE 只有 32 字节！** 地址 0x68 会被 mask 成 `0x68 & 0x1F = 0x08`，读错位置。
 
-### 6.3 根本障碍
+### 6.3 尝试 3：直接读 Dubhe 加密引擎寄存器（关键实验）
+
+bk_idk 源码显示 Dubhe 加密引擎基地址 `DUBHE_BASE_S = 0x4b110000`：
+- OTP Manager @ +0x400
+- OTP Space @ +0x1000（LCS 在偏移 0x68）
+
+在涂鸦固件 `user_main()`（`tal_log_init` 之后）加诊断代码：
+
+```c
+volatile uint32_t *dubhe = (volatile uint32_t *)0x4b110000U;
+printf("LCS_raw=0x%08x\n", dubhe[(0x1000+0x68)/4]);
+printf("SB_PK  =0x%08x\n", dubhe[(0x1000+0x28)/4]);
+```
+
+**结果（串口实际输出）**：
+```
+=====LCS=====
+OTP_SET  = 0x00000001    (INIT_DONE=1, DIRECT_RD=0)
+LCS_raw  = 0x00000000    ← LCS 读到 0
+LCS_inv  = 0xFFFFFFFF    ← 取反
+SB_PK    = 0x00000000    ← Secure Boot PK Hash 读到 0
+DBG_PK   = 0x00000000    ← Debug PK Hash 读到 0
+```
+
+但同一次实验中，OTP Space 偏移 0x18-0x20（DEV_ROOT_KEY）**读到了非零值**：
+```
++0x1018 = 0x59e34b8b
++0x101c = 0xae88f4c9
++0x1020 = 0x1c276473
+```
+
+### 6.4 TrustZone 安全过滤（最终发现）
+
+**AP 能读 DEV_ROOT_KEY，但读不到 LCS/PK_HASH** —— 这是 TrustZone 安全访问控制：
+
+| OTP 区域 | 偏移 | AP(non-secure) 读 | 实际含义 |
+|---|---|---|---|
+| MODEL_ID / MODEL_KEY | 0x00-0x13 | ✅ 可读 | 非敏感信息 |
+| DEV_ROOT_KEY | 0x18-0x27 | ✅ 可读 | 设备根密钥（非安全侧可用） |
+| **SEC_BT_PK_HASH** | **0x28-0x47** | ❌ **读出 0** | Secure Boot 公钥哈希（secure-only） |
+| **SEC_DBG_PK_HASH** | **0x48-0x67** | ❌ **读出 0** | Secure Debug 公钥哈希（secure-only） |
+| **LCS** | **0x68-0x6B** | ❌ **读出 0** | Lifecycle State（secure-only） |
+
+**结论**：LCS 和 PK_HASH 是 **secure-only** 区域，AP（non-secure 代码）读取时被 TrustZone 过滤返回 0。
+
+这意味着**无法通过 AP 固件读取 LCS 真实值**——除非：
+1. 跑 secure 固件（TFM/secure boot ROM）
+2. 或通过 CP 的 secure service 间接读取
+
+### 6.5 根本障碍总结
 
 T5AI 有**两套 OTP**：
 
 | 类型 | 控制器 | 容量 | 存储 | 访问方式 |
 |---|---|---|---|---|
 | **传统 EFUSE** | 0x44880000 | 32 字节 | MAC/calibration | 直接寄存器 |
-| **Dubhe OTP** | Dubhe 加密引擎 | ~256 字节 | LCS/密钥/哈希 | 加密协议 |
+| **Dubhe OTP** | 0x4b110000+0x1000 | ~256 字节 | LCS/密钥/哈希 | Dubhe 引擎 + **TrustZone 过滤** |
 
-**LCS 在 Dubhe OTP（偏移 0x68）**，需要 Dubhe 加密引擎驱动读取。
-该驱动只在 CP 的 `secure_calibration` 组件里，AP 固件不直接访问。
+**LCS 在 Dubhe OTP（偏移 0x68）**，但：
+1. 传统 EFUSE 读不到（地址超出 32 字节范围）
+2. 直接读 Dubhe OTP Space 被 TrustZone 过滤（secure-only，返回 0）
+3. Dubhe 加密引擎驱动只在 CP 的 `secure_calibration` 组件里
+4. AP 固件**无法读取 LCS 真实值**
 
 ### 6.4 多核架构限制
 
@@ -451,7 +503,22 @@ void board_debug_disable() {
 | CPU halt 失败 | 调试逻辑禁用 | ❌ 配置问题 |
 
 **结论：T5AI 的 SWD 被 boot ROM 或 EFUSE 永久禁用**。
-涂鸦出厂时很可能把 LCS 推进到 **DD(3) 或 DR(7)**（量产模式）。
+
+#### LCS 推断（无法直接读取，靠行为推断）
+
+虽然无法读取 LCS 寄存器真实值（TrustZone secure 过滤），但通过**5 个固件的行为对比**可以推断：
+
+| 固件 | 有签名？ | 能跑？ | 推断 |
+|---|---|---|---|
+| 涂鸦固件 | ✅ 涂鸦签的 | ✅ 跑（串口有输出） | 正常 |
+| bk_idk ab_bootloader | ❌ | ❌ 不出字 | 被拒 |
+| bk_idk normal_bootloader | ❌ | ❌ 不出字 | 被拒 |
+| Zephyr (magic 0x100) | ❌ | ❌ 不出字 | 被拒 |
+| Zephyr (magic 0x110) | ❌ | ❌ 不出字 | 被拒 |
+
+**4 个无签名固件全部不跑，只有涂鸦签名的固件能跑** → secure boot 强制开启。
+
+推断：涂鸦出厂时把 LCS 推进到 **DD(3) 或 DR(7)**（量产模式），并烧了涂鸦公钥哈希到 OTP。
 
 ### 8.2 恢复 SWD 的理论可能性
 
