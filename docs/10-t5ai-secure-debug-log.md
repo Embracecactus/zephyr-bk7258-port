@@ -1,0 +1,615 @@
+# T5AI 安全调试实战记录
+
+> 本文档记录在涂鸦 T5AI 开发板上**逆向分析 SWD 调试锁定**的完整过程。
+> 从"烧录无反应"开始，一步步揭示 BK7236/T5AI 的安全机制。
+> 这是真实 IoT 设备逆向的典型案例——黑盒分析、源码对照、协议推理。
+
+---
+
+## 0. 背景与起点
+
+### 已有条件
+
+- 涂鸦 T5AI 开发板（基于 Beken BK7258 IP）
+- Windows + BKFIL 烧录工具
+- J-Link V9 调试器
+- bk_idk 源码（Beken 官方 SDK）
+- TuyaOpen 源码（涂鸦 SDK，含 T5AI 平台）
+- 编译好的 Zephyr hello_world.bin（~9KB）
+
+### 遇到的问题
+
+Zephyr 镜像通过 BKFIL 烧录到 0x0 后，串口**无任何输出**。
+即使加 `soc_reset_hook` 在最早时机戳 UART 寄存器，仍然无输出。
+本文档记录找出**为什么没输出**的完整调查过程。
+
+---
+
+## 1. 硬件身份核实
+
+### 第一个误判
+
+最初以为芯片是 **BK7258**（Cortex-M33, 120MHz）。
+Zephyr 移植按这个假设配置，但烧录后无反应。
+
+### 真相浮出水面
+
+BKFIL 烧录 log 第一行就是关键证据：
+
+```
+Current Chip is : BK7236
+```
+
+BKFIL 通过 UART 握手从 boot ROM 读出芯片 ID —— **实际是 BK7236**。
+BK7236 和 BK7258 是同系列，寄存器地址相同（FLASH=0x02000000, SRAM=0x28000000, UART0=0x44820000），但 CPU 核心不同。
+
+### CPU 核心确认
+
+用 J-Link connect 读 CPUID（详见第 4 节），得到：
+
+```
+CPUID = 0x631F1320
+Implementer = 0x63 (ARM China)   ← 不是标准 ARM UK！
+Found STAR r1p0, Little endian
+```
+
+**CPU 是 ARM China STAR-MC1**（Armv8-M Mainline），不是标准 Cortex-M33：
+- 频率高达 **480 MHz**（不是假设的 120MHz）
+- 双精度 FPU
+- 16 KB ITCM + 16 KB DTCM
+- 内置 TrustZone
+- SIMD DSP 指令
+
+**教训**：芯片 marketing 名（BK7258/T5AI）跟实际芯片 ID（BK7236）可能不同。
+做移植前必须先通过工具确认芯片 ID，不能只看丝印。
+
+---
+
+## 2. 镜像格式逆向
+
+### 现象
+
+BKFIL 烧 bk_idk prebuilt `ab_bootloader.bin` 到 0x0，串口无输出。
+烧 bk_idk `normal_bootloader.bin` 到 0x0，串口无输出。
+烧 Zephyr packaged bin 到 0x0，串口无输出。
+
+### 关键对比
+
+找到涂鸦固件 `T5-ai-project_QIO_1.0.0.bin`（2.1MB，完整 flash 镜像），
+跟 bk_idk prebuilt `bootloader.bin` 对比前 0x130 字节：
+
+| 偏移 | bk_idk bootloader | 涂鸦固件 | 差异 |
+|---|---|---|---|
+| 0x000 | `0000 0328 c101 0002` | `0000 0328 c101 0002` | ✅ vector table 相同 |
+| 0x100 | `424b 3732 3336` (BK7236) | `0000 0000 0000` | ❌ bk_idk magic 在此 |
+| 0x110 | `0000 0000 0000` | `424b 3732 3336` (BK7236) | ❌ 涂鸦 magic 在此 |
+
+### 核心发现
+
+**涂鸦的 magic "BK7236\0" 在偏移 0x110，不是 bk_idk 的 0x100！**
+
+差异是 0x10（16 字节）。我们之前的打包脚本 `bk_image_patch.py` 把 magic 写在 0x100 —— **位置错了！**
+
+### 涂鸦 partition 布局
+
+从涂鸦固件烧录后的串口 log：
+```
+u_bootloader enter
+jump toxx:0x2010000       ← app 在 0x02010000
+```
+
+| 项 | bk_idk 假设 | 涂鸦实际 |
+|---|---|---|
+| Bootloader | 0x0 | 0x0（相同） |
+| **App 地址** | 0x02011000 | **0x02010000** |
+| **magic 偏移** | 0x100 | **0x110** |
+
+### 修正打包脚本
+
+```python
+# bk_image_patch.py
+MAGIC = b'\x42\x4b\x37\x32\x33\x36\x00'   # "BK7236\0"
+MAGIC_OFFSET = 0x110   # 涂鸦 T5AI: 0x110（非 bk_idk 的 0x100）
+```
+
+---
+
+## 3. SWD 调试全流程
+
+### 3.1 接线
+
+J-Link V9（20-pin）→ T5AI SWD 排针（10-pin）杜邦线飞线：
+
+| J-Link Pin | 信号 | 板子 SWD 排针 |
+|---|---|---|
+| 1 | VCC/VTref | VCC/3V3 |
+| 7 | TMS/SWDIO | SWDIO |
+| 9 | TCK/SWCLK | SWCLK |
+| **15** | **nSRST** | **nRST**（关键！） |
+| 2/4/6/... | GND | GND |
+
+**踩坑**：最初没接 Pin 15（nSRST），J-Link 报：
+```
+WARNING: RESET (pin 15) high, but should be low.
+```
+接上 RESET 线后才进入正常 reset 流程。
+
+### 3.2 SWD 物理层成功
+
+J-Link connect 后识别到：
+
+```
+Found SW-DP with ID 0x1BE12AEB       ← ARM China 自定义 ID
+DPIDR: 0x1BE12AEB
+CoreSight SoC-400 or earlier
+AP[0]: AHB-AP (IDR: 0x1AEB0015)
+CPUID register: 0x631F1320
+Implementer code: 0x63 (ARM China)
+Found STAR r1p0, Little endian.
+```
+
+**SWD 物理层完全通** —— 能识别芯片、读 CPUID、扫描 CoreSight 组件。
+
+### 3.3 CPU halt 失败
+
+但接下来：
+
+```
+J-Link> halt
+WARNING: CPU could not be halted
+```
+
+**CPU 无法 halt！** 关键信息：
+
+```
+Security extension: implemented
+Secure debug: disabled               ← 关键
+```
+
+### 3.4 halt 失败的原因分析
+
+ARM TrustZone 调试机制：
+- **DAP（Debug Access Port）**：独立硬件，用于 SWD 协议握手
+- **AHB-AP**：总线访问端口，通过它读内存
+- **CPU Debug Logic**：控制 CPU halt/step/breakpoint
+
+J-Link 能识别 SW-DP（DAP 工作），但 halt 失败（CPU Debug Logic 被禁用）。
+**`Secure debug: disabled`** 意味着 secure domain 的调试逻辑关闭。
+
+### 3.5 按住 RESET 测试
+
+```
+J-Link> connect + h       ← CPU 在 reset 状态
+PC = 00000000             ← 读到全 0（reset 默认值）
+SP = 00000000
+J-Link> regs              ← 松开 RESET 后
+CPU is not halted !       ← CPU 跑起来后 SWD 失效
+```
+
+**结论**：CPU 在 reset 状态时 J-Link 能 halt（其实是 reset 停止），但 reset 释放后立即失去控制。
+
+---
+
+## 4. 锁定类型诊断
+
+### 4.1 三种可能的锁
+
+| 类型 | 位置 | 可逆性 |
+|---|---|---|
+| **EFUSE 永久锁** | 芯片熔丝 | ❌ 物理不可逆 |
+| **软件禁用** | boot ROM / 固件写寄存器 | ✅ 可绕过 |
+| **Secure boot 鉴权** | 需要 debug certificate | ⚠️ 需要私钥 |
+
+### 4.2 擦除 flash 测试（关键！）
+
+如果锁在**固件层**（涂鸦固件运行时禁用 SWD），擦除 flash 后应该恢复。
+如果锁在**boot ROM 或 EFUSE 层**，擦除 flash 无效。
+
+```cmd
+bk_loader.exe erase -p 7 -b 115200 --chip-erase
+```
+
+擦除成功（"EraseFlash ->pass"），断电重新上电后立即 J-Link connect：
+
+```
+J-Link> halt
+WARNING: CPU could not be halted       ← 仍然失败！
+```
+
+**擦除整个 flash 后 SWD 仍然不工作** → 锁**不在固件层**。
+
+### 4.3 烧 bk_idk 原版固件测试
+
+如果锁在**涂鸦固件层**（涂鸦代码禁用 SWD），烧 bk_idk 原版（开发用，不禁用 SWD）应该恢复。
+
+烧 bk_idk `normal_bootloader.bin` 到 0x0，然后 J-Link connect：
+
+```
+J-Link> halt
+WARNING: CPU could not be halted       ← 仍然失败！
+```
+
+**烧 Beken 原版固件后 SWD 仍然不工作** → 锁**不在涂鸦固件层**。
+
+### 4.4 结论
+
+```
+擦除 flash       → SWD 不工作
+烧 bk_idk 原版   → SWD 不工作
+烧涂鸦固件       → SWD 不工作
+```
+
+**锁在 boot ROM 或 EFUSE 层** —— 每次 CPU 启动，boot ROM 都禁用 SWD，
+与 flash 内容无关。
+
+---
+
+## 5. Secure Boot 机制深度分析（源码级）
+
+### 5.1 发现 bootrom.bin
+
+bk_idk 的 secure boot 测试项目提供了一份 boot ROM 镜像：
+
+```
+bk_idk/projects/security/secureboot_tfm_test/config/bk7236/bootrom.bin
+大小: 73544 字节
+```
+
+这是 secure boot 测试用的 boot ROM 实现（链接到 SRAM，跟真实 mask ROM 逻辑相似）。
+
+### 5.2 boot ROM 字符串分析
+
+提取字符串找 secure boot 决策逻辑：
+
+```
+bk: aon boot flag=%x
+bk: Read lifecycle: %s
+bk: Secure boot can't be disabled when lifecycle > DM !
+bk: Secure Boot Pubkey Hash in OTP are blank!
+bk: Secure Boot is bypassed!
+bk: Start Primary Boot...
+bk: Primary Boot verified fail! Try Recovery Boot...
+bk: Magic Number incorrect
+bk: Bad Signature Scheme: 0x%x
+bk: efuse data=%x
+```
+
+**完整启动决策树**：
+
+```
+CPU 上电
+  ↓
+读 OTP/EFUSE (hal_otp_init)
+  ↓
+读 Lifecycle 状态 (LCS)
+  ├─ LCS ≤ DM (开发模式)
+  │   └─ Secure boot 可选
+  │       ├─ OTP 公钥哈希空白 → bypass
+  │       └─ OTP 有公钥哈希 → 验签
+  └─ LCS > DM (量产模式)
+      └─ Secure boot 强制开启（不可禁用）
+  ↓
+读 manifest（镜像签名信息）
+  ↓
+验证签名 + Hash
+  ├─ 通过 → 跳转到 app
+  └─ 失败 → 尝试 Recovery Boot → 都失败则挂起
+```
+
+### 5.3 LCS 状态机（来自源码 `dubhe_otp.h`）
+
+```c
+DBH_DEV_LCS_CM      = 0,    // Chip Manufacturing（芯片制造，出厂初始）
+DBH_DEV_LCS_DM      = 1,    // Development Mode（开发模式，可调试）
+DBH_DEV_LCS_DD      = 3,    // Debug Disabled（调试禁用，量产）
+DBH_DEV_LCS_DR      = 7,    // Deployed/RMA（部署/返修，最严格）
+DBH_DEV_LCS_INVALID = 0xFF  // 无效
+```
+
+**单向状态机**（来自 `hal_otp_with_dubhe.c:265`）：
+
+```c
+if (cur_lcs > target_lcs) {
+    // 错误：不能从高 LCS 回退到低 LCS
+}
+```
+
+```
+CM(0) → DM(1) → DD(3) → DR(7)
+ 出厂    开发    量产    返修
+可调试   可调试   ❌锁    ❌锁
+        ↑                ↑
+       可回到这里吗？   到这里就永久锁死
+```
+
+### 5.4 OTP 完整布局（来自 `dubhe_otp.h`）
+
+```
+偏移    内容                         用途
+0x00    MODEL_ID                     设备型号
+0x04    MODEL_KEY                    厂商密钥
+0x14    DEVICE_ID                    设备 ID
+0x18    DEV_ROOT_KEY                 设备根密钥
+0x28    SEC_BT_PK_HASH (32字节)      Secure Boot 公钥哈希
+0x48    SEC_DBG_PK_HASH (32字节)     Secure Debug 公钥哈希
+0x68    LCS (4字节)                  Lifecycle State ← 决定一切！
+0x7C    LOCK_CTRL                    锁定控制
+0x80    USR_NON_SEC_REGION           用户非安全区
+```
+
+### 5.5 LCS 读取实现（来自 `dubhe_otp.c`）
+
+```c
+static arm_ce_dev_lcs_t _arm_ce_get_lcs(void) {
+    uint32_t output = 0;
+    _DBH_READ_OTP_INFO(0x68, 4, &output);          // 读 OTP 偏移 0x68
+    lcs = output & DBH_LIFE_CYCLE_MASK;
+    if (lcs == 0 || lcs == 1 || lcs == 3 || lcs == 7)
+        return lcs;
+    else
+        return 0xFF;  // INVALID
+}
+```
+
+**LCS 通过 Dubhe 加密引擎读**，不是普通内存访问。
+
+---
+
+## 6. 尝试读 LCS（失败记录）
+
+### 6.1 尝试 1：bk_efuse_read_byte
+
+TuyaOS 有 `bk_efuse_read_byte(addr, data)` API。在涂鸦固件 `user_main()` 加诊断代码读 0x68：
+
+```c
+bk_efuse_driver_init();
+uint8_t lcs_byte = 0xFF;
+bk_efuse_read_byte(0x68, &lcs_byte);
+```
+
+**结果**：链接失败 —— `bk_efuse_read_byte` 在 CP（Co-Processor）库里，AP（Application Processor）没链接。
+
+### 6.2 尝试 2：直接读 EFUSE 寄存器
+
+查 efuse_ll.h 发现传统 EFUSE 控制器：
+
+```
+EFUSE_R_BASE = 0x44880000
+EFUSE_F_ADDR = 5 bit (掩码 0x1F，最大地址 31)
+```
+
+**传统 EFUSE 只有 32 字节！** 地址 0x68 会被 mask 成 `0x68 & 0x1F = 0x08`，读错位置。
+
+### 6.3 根本障碍
+
+T5AI 有**两套 OTP**：
+
+| 类型 | 控制器 | 容量 | 存储 | 访问方式 |
+|---|---|---|---|---|
+| **传统 EFUSE** | 0x44880000 | 32 字节 | MAC/calibration | 直接寄存器 |
+| **Dubhe OTP** | Dubhe 加密引擎 | ~256 字节 | LCS/密钥/哈希 | 加密协议 |
+
+**LCS 在 Dubhe OTP（偏移 0x68）**，需要 Dubhe 加密引擎驱动读取。
+该驱动只在 CP 的 `secure_calibration` 组件里，AP 固件不直接访问。
+
+### 6.4 多核架构限制
+
+T5AI 是多核芯片：
+- **AP**（Application Processor）：跑 LVGL/UI（我们的 user_main 在这）
+- **CP**（Co-Processor）：跑 WiFi/蓝牙/**安全服务**
+
+AP 想读 Dubhe OTP 需要：
+1. 通过 IPC 调用 CP 的 secure service
+2. 或者直接访问 Dubhe 寄存器（需要逆向加密引擎协议）
+
+两者都超出"简单诊断"的范围。
+
+---
+
+## 7. 网络搜索结果
+
+### 7.1 公开破解方法
+
+搜索 BK7258/BK7236 SWD unlock，**没有找到公开的破解成功案例**。
+
+找到的相关资料：
+- [BK7258 固件逆向防护](https://www.cnblogs.com/vboxprotector/p/19396801.html) —— 讲**软件层**禁用 SWD 的方法（`board_debug_disable`），不是 EFUSE 锁
+- [Realtek SWD 保护文档](https://aiot.realmcu.com/zh/latest/rtos/secure/swd_protection/index.html) —— 通用 ARM MCU 的 eFuse 保护机制说明
+- [Cionlabs BK7238 JTAG 指南](https://cionlabs.com/knowledge-base/jtag-debugging-setup/) —— 用 JTAG（不是 SWD）调试 BK7238
+
+### 7.2 软件禁用 vs 硬件锁
+
+博客园文章显示 BK7258 有软件禁用 SWD 的方法：
+
+```c
+void board_debug_disable() {
+    *(volatile uint32_t *)0x40000008 |= (1 << 24);  // 禁用 SWD 时钟
+    pinmux_set_function(PB0, PB0_GPIO);              // 复用为 GPIO
+}
+```
+
+**但这是软件禁用（可逆）**，跟我们遇到的 boot ROM/EFUSE 锁（不可逆）不同。
+
+### 7.3 OpenBeken 社区
+
+[OpenBeken 项目](https://github.com/openshwprojects/OpenBK7231T_App) 专门逆向 Beken 芯片，
+但主要支持老款 BK7231T/N，**BK7258/BK7236 支持有限**。
+
+---
+
+## 8. 最终结论
+
+### 8.1 T5AI SWD 锁定类型
+
+基于完整诊断：
+
+| 测试 | 结果 | 排除 |
+|---|---|---|
+| 擦除 flash 后 SWD 不工作 | 锁不在固件层 | ❌ 涂鸦固件禁用 |
+| 烧 bk_idk 原版 SWD 不工作 | 锁不在涂鸦层 | ❌ 涂鸦定制 |
+| SWD 物理层通 | 接线正确 | ❌ 硬件接线 |
+| CPU halt 失败 | 调试逻辑禁用 | ❌ 配置问题 |
+
+**结论：T5AI 的 SWD 被 boot ROM 或 EFUSE 永久禁用**。
+涂鸦出厂时很可能把 LCS 推进到 **DD(3) 或 DR(7)**（量产模式）。
+
+### 8.2 恢复 SWD 的理论可能性
+
+| 方法 | 可行性 | 说明 |
+|---|---|---|
+| 擦除 flash | ❌ | 已试，无效 |
+| 烧替代固件 | ❌ | 已试，无效 |
+| 改 EFUSE LCS 回退 | ❌ | LCS 单向，物理不可逆 |
+| Secure debug certificate | ⚠️ | 需要涂鸦私钥 |
+| 电压故障注入（Glitch） | 🔶 | 需要专业设备（ChipWhisperer 等） |
+| 芯片 decapping | 🔶 | 破坏性开片，读 mask ROM |
+
+**实际恢复可能性极低**。
+
+### 8.3 官方声明
+
+涂鸦 TuyaOpen 文档明确说：
+
+> 当前 TuyaOpen 支持的 IoT 和 AI+IoT 类芯片**不支持 J-Link 类调试工具**，
+> 统一采用串口日志方式进行调试。
+
+这是**设计决策**，不是 bug。
+
+---
+
+## 9. 学到的知识总结
+
+虽然没破解 SWD，但这次调查学到了**完整的 IoT 芯片安全机制**：
+
+### 9.1 ARM TrustZone 安全架构
+
+- **DAP / AHB-AP / CPU Debug Logic** 三层调试架构
+- DAP 通不代表能 halt CPU（调试逻辑可能被禁用）
+- Secure debug 需要证书认证
+
+### 9.2 一次性编程存储（OTP/EFUSE）
+
+- **传统 EFUSE**：小容量（32字节），存 MAC/calibration
+- **Dubhe OTP**：大容量（256字节），存密钥/LCS/哈希
+- 两者是**不同的硬件控制器**
+
+### 9.3 LCS 生命周期状态机
+
+- **CM → DM → DD → DR** 单向递增
+- DM 模式可调试，DD/DR 模式锁死
+- 商业芯片防回退的核心机制
+
+### 9.4 Secure Boot 完整流程
+
+```
+CPU 复位 → boot ROM → 读 LCS → 读 OTP 公钥哈希
+→ 验证镜像签名 → 跳转 app
+```
+
+### 9.5 黑盒调试方法论
+
+- **对比法**：涂鸦固件 vs bk_idk prebuilt，找 magic 位置差异
+- **排除法**：擦除 flash / 烧原版固件，逐层排除锁定来源
+- **源码对照**：bk_idk 提供完整 secure boot 源码，理解机制
+- **工具组合**：BKFIL（烧录）+ J-Link（SWD）+ 源码（机制）
+
+### 9.6 多核 SoC 架构
+
+- T5AI 是**异构多核**：AP（UI）+ CP（WiFi/安全）
+- AP 和 CP 有不同的固件和库
+- 跨核访问安全资源需要 IPC
+
+---
+
+## 10. 对 Zephyr 移植的影响
+
+### 10.1 已确认的修正点
+
+| 项 | 原配置 | 正确配置 |
+|---|---|---|
+| CPU | Cortex-M33 | **STAR-MC1**（ARM China） |
+| 频率 | 120 MHz | **480 MHz** |
+| Magic 偏移 | 0x100 | **0x110**（涂鸦格式） |
+| App 地址 | 0x02011000 | **0x02010000**（涂鸦格式） |
+
+### 10.2 盲调策略
+
+由于 SWD 不可用，Zephyr 移植只能**靠串口 log 盲调**：
+
+1. 修正 Zephyr 链接地址到 0x02010000
+2. 打包时 magic 写到 0x110
+3. 在 `soc_reset_hook` 戳 UART 寄存器输出诊断字符
+4. 烧录后看串口输出判断执行到了哪一步
+
+### 10.3 CPU 时钟配置
+
+STAR-MC1 是 480MHz，不是之前假设的 120MHz。
+需要修改 Zephyr Kconfig：
+
+```kconfig
+config SYS_CLOCK_HW_CYCLES_PER_SEC
+    int
+    default 480000000    # 不是 120000000
+```
+
+UART 波特率计算也依赖正确的时钟配置。
+
+---
+
+## 11. 参考资源
+
+### 源码
+
+- [bk_idk secure boot 测试项目](https://github.com/lijian/project/TuyaOpen/bk_idk/tree/main/projects/security/secureboot_tfm_test)
+- [Dubhe OTP 驱动源码](https://github.com/lijian/project/TuyaOpen/bk_idk/tree/main/components/tfm/tfm/platform/ext/target/beken/common/hal/accelerator/dubhe_driver)
+- [TuyaOpen T5AI 平台](https://github.com/lijian/project/TuyaOpen/TuyaOpen/platform/T5AI)
+
+### 文档
+
+- [BK7258 固件逆向防护](https://www.cnblogs.com/vboxprotector/p/19396801.html)
+- [Realtek SWD 保护机制](https://aiot.realmcu.com/zh/latest/rtos/secure/swd_protection/index.html)
+- [Cionlabs BK7238 JTAG 调试](https://cionlabs.com/knowledge-base/jtag-debugging-setup/)
+- [Segger J-Link 故障排除](https://kb.segger.com/J-Link_Troubleshooting)
+
+### 工具
+
+- **BKFIL** (bk_loader.exe)：Beken 烧录工具，支持 flash 读写擦除
+- **J-Link Commander** (JLinkExe)：SWD/JTAG 调试工具
+- **Ghidra**：免费开源反汇编工具（未使用，有源码时不需要）
+
+---
+
+## 12. 教训与反思
+
+### 12.1 时间投入
+
+这次调查花了大量时间在 SWD 上，最终确认不可用。
+如果一开始就接受涂鸦官方声明（"不支持 J-Link"），可以省很多时间。
+
+**但调查过程本身的学习价值远超结果** —— 理解了完整的 IoT 安全机制。
+
+### 12.2 方法论改进
+
+**应该更早做的**：
+1. 读官方文档（涂鸦明确说不支持 J-Link）
+2. 确认芯片 ID（BKFIL log 一开始就显示 BK7236）
+3. 对比涂鸦固件格式（magic 0x110 差异很快就找到）
+
+**过度投入的**：
+1. 反复尝试 J-Link connect（确认失败后还试了多种 reset 策略）
+2. 尝试在 AP 固件读 LCS（架构限制注定了失败）
+
+### 12.3 适合 T5AI 的调试方式
+
+既然 SWD 不可用，T5AI 上的调试应该用：
+
+1. **串口 log**（主要方式）
+2. **Ghidra 静态分析**（理解代码逻辑）
+3. **二进制对比**（找格式差异）
+4. **源码阅读**（bk_idk 提供完整源码）
+
+---
+
+*文档日期：2026-06-29*
+*调查耗时：约 4 小时*
+*结论：T5AI SWD 永久锁死，转向串口 + 静态分析调试*

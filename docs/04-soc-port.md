@@ -821,7 +821,8 @@ endif # BOARD_BK7258_EVB
 # BK7258 EVB 配置
 
 # 系统选项
-CONFIG_SYS_CLOCK_HW_CYCLES_PER_SEC=120000000    # 来源: bk_idk CONFIG_DCO_FREQ
+# 来源: bk_idk CONFIG_DCO_FREQ = 120000000
+CONFIG_SYS_CLOCK_HW_CYCLES_PER_SEC=120000000
 
 # 内存配置
 CONFIG_MAIN_STACK_SIZE=4096
@@ -832,6 +833,24 @@ CONFIG_ISR_STACK_SIZE=2048
 # CONFIG_UART_CONSOLE=y
 # CONFIG_UART_1=y
 ```
+
+> ⚠️ **踩坑警告 #7：`.conf` / `defconfig` 文件不能写行尾注释！**
+>
+> Zephyr 的 conf 解析器和 Kconfig 文件解析器规则**不同**：
+>
+> | 文件类型 | 行尾注释 `KEY=value # xxx` | 正确写法 |
+> |---|---|---|
+> | `Kconfig` / `Kconfig.*` | ✓ 可以 | `default 120000000 # 来源...` |
+> | `*_defconfig` / `prj.conf` / 任意 `.conf` | ✗ **不行**！ | 注释必须**单独一行**写在值之前 |
+>
+> 在 defconfig 里写 `CONFIG_SYS_CLOCK_HW_CYCLES_PER_SEC=120000000    # 来源: bk_idk`，会被 conf 解析器当成把整个 `120000000    # 来源: bk_idk` 字符串赋值给一个 `int` 选项，于是触发：
+>
+> ```
+> warning: the value '120000000    # 来源: bk_idk CONFIG_DCO_FREQ' is invalid
+> error: Aborting due to Kconfig warnings
+> ```
+>
+> **规则**：在 defconfig / prj.conf 这类文件里，所有 `#` 注释必须**独占一行**，写在 `KEY=value` 的上一行。上面代码块里 "来源: bk_idk..." 就是这么做的，照抄即可。
 
 ### `boards/beken/bk7258_evb/CMakeLists.txt`
 
@@ -979,6 +998,95 @@ hello_world 128 KB 远远够用（链接后 < 100 KB），所以先用最小集�
 
 ---
 
+### 10.5 ★ 把固件烧到 BK7258（在 Windows 上做，WSL2 只负责编译）
+
+> 💡 **分工建议**：WSL2/Docker 做编译，Windows 做烧录。BK7258 没有标准 J-Link/OpenOCD 路线，官方烧录工具是 **BKFIL**（Beken Flash Image Loader），只跑在 Windows 上。这种分工最务实。
+
+#### 10.5.1 烧录工具与硬件
+
+| 项 | 内容 |
+|---|---|
+| 工具 | **BKFIL**（Beken 官方烧录器，Windows GUI） |
+| 下载页 | https://dl.bekencorp.com/tools/flash/ 取最新版（如 `BEKEN_BKFIL_V2.1.6.0_20231123.zip`） |
+| 传输方式 | **UART**（不是 J-Link/USB/SDIO），用 CH340 串口小板 |
+| 下载串口 | 板上的 **DL_UART0**（不是 log 的 UART0；BK7258 用 UART0 进 ROM 下载模式） |
+| 资料来源 | bk_idk 文档：`docs/bk7258/zh_CN/get-started/index.rst` |
+
+接线示意：
+
+```
+[PC USB] ←→ [CH340 串口小板] ←→ RX/TX ←→ [BK7258 EVB 的 DL_UART0]
+```
+
+> ⚠️ 一定要接到 **DL_UART0**。接错到 UART1 / UART2 烧不进去。具体引脚看 EVB 原理图。
+
+#### 10.5.2 把 bin 从 WSL2/Docker 拿到 Windows
+
+编译产物是 `build/zephyr/zephyr.bin`（约 10 KB 裸 bin）。看你的工程挂载方式选一种：
+
+**方案 A：build 目录在 WSL2 主机文件系统**（多数情况）
+
+```bash
+# 在 WSL2 里直接 cp 出来
+cp /workspace/zephyr-workspace/zephyr/samples/hello_world/build/zephyr/zephyr.bin \
+   ~/zephyr_hello.bin
+
+# 用 explorer 打开所在目录（在 Windows 资源管理器里直接看到）
+explorer.exe $(wslpath -w ~)
+# 或者直接复制到 Windows 的某个盘（例如 C:\Temp）
+cp ~/zephyr_hello.bin /mnt/c/Temp/zephyr_hello.bin
+```
+
+**方案 B：build 目录在 docker 容器内部**（不在 WSL2 挂载）
+
+```bash
+# 在 WSL2 里从容器 cp 出来（<容器名或ID> 用 docker ps 查）
+docker cp <容器名或ID>:/workspace/zephyr-workspace/zephyr/samples/hello_world/build/zephyr/zephyr.bin \
+        ~/zephyr_hello.bin
+```
+
+> 💡 判断的快速方法：在 WSL2 里 `ls /workspace/zephyr-workspace/zephyr/samples/hello_world/build/zephyr/zephyr.bin`，能列到就是方案 A；列不到说明 build 在容器内，用方案 B。
+
+#### 10.5.3 BKFIL 烧录步骤
+
+1. **接好 CH340 + DL_UART0**，在 Windows 设备管理器确认有新 COM 口
+2. 解压 BKFIL，运行 `BKFIL.exe`
+3. 选串口 = 上面那个 COM 口
+4. 选 bin 文件 = `zephyr_hello.bin`
+5. （如有"烧写起始地址"字段，**填 `0x02000000`**——对应 DTS 里 `flash0` 的 reg 起点，来源 `bk_idk/include/soc/bk7258/reg_base.h` 的 `SOC_FLASH_DATA_BASE`）
+6. 点击 **烧录** → 等进度条走完
+7. **板子掉电重启**（拔插 USB），观察现象
+
+#### 10.5.4 ⚠️ 第一次烧的预期与试错
+
+Zephyr 的 `zephyr.bin` 是**裸 bin**，可能不带 BK7258 ROM bootloader 期望的 header。bk_idk 自家 `all-app.bin` 是经过 `beken_packager.exe` 打包加 header 的。三种可能结果：
+
+| 结果 | 含义 | 下一步 |
+|---|---|---|
+| ✅ 直接跑起来 | BKFIL 默认配置正好把 bin 写到 `0x02000000`，向量表对上了 | 验证（看 10.5.5） |
+| ⚠️ 烧完成但跑不起来 | bin 地址符不上、或需要 header | 在 BKFIL 里手动选起始地址 = `0x02000000`；或用 `beken_packager.exe` 给 bin 加 header |
+| ❌ BKFIL 报错 / 不识别 | 裸 bin 不被接受 | 同上，先打包再烧；或确认 EVB 进了下载模式（按住 BOOT 按键上电） |
+
+> 💡 **这是预期的移植期试错，不要慌**。Zephyr 的 `zephyr.bin` 是"原始镜像"，BK7258 的烧录约定需要逐步对齐。第一次以"先烧上去能跑"为最小目标，跑起来再优化。
+
+#### 10.5.5 验证 hello_world 运行
+
+烧完重启后，判断成功：
+
+| 现象 | 结论 |
+|---|---|
+| 板侧 LED    状态变化（如果 hello_world 有 GPIO 输出） | 大概率跑起来了 |
+| 串口 UART0 输出（但前提是接的是串口 Log 的 UART，不是 DL_UART0） | 推荐先看这个 |
+| 完全没反应、上电即复位 | hello_world 没 RTC/很可能是 boot/向量地址没对上 |
+
+> ⚠️ 注意：`hello_world` 默认依赖 **UART console** 输出 `Hello World!`，但本移植 **UART 驱动还没做**（见 04 章 defconfig 里 `# CONFIG_UART_CONSOLE=y` 被注释）。所以**第一次烧大概率没有 printf 输出**，只能靠 LED / GDB / RTT 判断。这是预期，等 06 章 UART 驱动做完才能见 log。
+
+#### 10.5.6 调试（可选，对 hello_world 来说建议跳过）
+
+如果你想配 GDB 单步调试，BK7258 一般用专门的 Lauterbach（TRACE32）或 BK 自家工具，docker 里的 openocd **没有 BK7258 的 target cfg**，所以 Zephyr 的 `west debug` 暂时不能用。hello_world 这种简单测试，加 `printk` 远比配 GDB 快——把验证留到 06/07 章 UART 通了之后。
+
+---
+
 ## 11. Step 9：编译验证
 
 ```bash
@@ -1040,6 +1148,9 @@ grep -E "flash0|sram0|nvic" build/zephyr/zephyr.dts
 | `NVIC_SetPriorityGrouping undeclared` | 用了 ST HAL 的非标准宏 | 整个 irq.c 不要参与编译 |
 | `z_arm_irq_priority_set requires 3 arguments` | 重定义了 Zephyr 已提供的 API | 同上，删掉 irq.c |
 | **镜像烧进去跑不起来**（编译过但运行错） | DTS 地址写错（如 Flash 写成 0x0） | 对照 bk_idk `reg_base.h` 核实所有地址 |
+| `the value '120000000    # 来源...' is invalid for ...SYS_CLOCK_HW_CYCLES_PER_SEC` | defconfig / prj.conf 行尾写了 `#` 注释 | 注释改到独占上一行，conf 文件禁止行尾注释（见 §9 警告 #7） |
+| BKFIL 烧完成但板子无反应（hello_world） | UART 驱动未做，没有 console 输出靠不上 printf 判断 | 先用 LED/RTT 验证；或推到 06 章 UART 通了再看（见 §10.5.5） |
+| BKFIL 不识别 `zephyr.bin` | Zephyr 是裸 bin，可能需要 header | 在 BKFIL 里手动设起始地址 `0x02000000`；或用 `beken_packager.exe` 打包（见 §10.5.4） |
 
 ---
 
@@ -1335,7 +1446,8 @@ endif # BOARD_BK7258_EVB
 
 ```ini
 # BK7258 EVB 配置
-CONFIG_SYS_CLOCK_HW_CYCLES_PER_SEC=120000000    # bk_idk CONFIG_DCO_FREQ
+# bk_idk CONFIG_DCO_FREQ = 120000000
+CONFIG_SYS_CLOCK_HW_CYCLES_PER_SEC=120000000
 CONFIG_MAIN_STACK_SIZE=4096
 CONFIG_IDLE_STACK_SIZE=1024
 CONFIG_ISR_STACK_SIZE=2048
@@ -1417,29 +1529,53 @@ build:
 
 告诉 Zephyr：进入这个模块时执行根目录 `CMakeLists.txt`，Kconfig 入口是 `Kconfig`。
 
-#### `CMakeLists.txt` —— 暴露头文件给 Zephyr 全局
+#### `CMakeLists.txt` —— 守卫式双入口（**关键**）
+
+bk_idk 仓库**根目录原本就有一个 `CMakeLists.txt`**，是它自己 ARMINO 构建系统的入口，全文依赖 `armino_build_set_property`、`__component_*` 这些 bk_idk 自创的 CMake 函数（定义在 `tools/cmake/` 下）。
+
+Zephyr 不认识这些函数。如果 `module.yml` 的 `cmake: .` 直接指向这个文件，Zephyr 的 configure 阶段会立刻报 `Unknown CMake command "armino_build_set_property"` 崩掉。
+
+**所以不能在原文件末尾追加 Zephyr 代码，也不能简单删掉原文件**（会让 bk_idk 自己的 SDK 用户无法构建）。正确做法是**守卫式双入口**——在文件**最前面**加一个 `if` 切换路径，原 ARMINO 逻辑一行不动地保留在后面：
 
 ```cmake
-# bk_idk/CMakeLists.txt（在 fork 仓库根目录新增，不要碰原有的）
-#
-# 这是 Zephyr Module 的入口。bk_idk 自己的构建系统（在 components/middleware/projects 下）
-# 仍然完整保留，不影响原 SDK 用户。
+# bk_idk/CMakeLists.txt（在原文件最前面追加这段守卫，原内容不动）
 
-# ZEPHYR_BK_IDK_MODULE_DIR 是 Zephyr 调用此 CMakeLists 时预设的变量，
-# 指向 bk_idk 在 workspace 中的绝对路径。
-if(DEFINED ZEPHYR_BK_IDK_MODULE_DIR)
-  # 我们被 Zephyr Module 机制调用了
-  zephyr_include_directories(
-    ${ZEPHYR_BK_IDK_MODULE_DIR}/include
-  )
-  zephyr_library_named(bk_idk)
-  # 这里可以加 bk_idk 中无依赖的纯寄存器层源文件（目前没有）
+# SPDX-License-Identifier: Apache-2.0
+#
+# 双入口 CMakeLists.txt：
+#   - 被 Zephyr Module 机制调用（ZEPHYR_BASE 已定义）→ 走 Zephyr 分支，末尾 return()
+#   - 被 bk_idk 自己的 ARMINO 构建系统调用            → 走原 ARMINO 逻辑（原样保留）
+
+if(DEFINED ZEPHYR_BASE)
+    # ───────── Zephyr Module 入口 ─────────
+    # 把 bk_idk 的 include/ 暴露给 Zephyr 全局 include path，
+    # 之后 Zephyr 代码里就能 #include <soc/bk7258/reg_base.h>。
+    #
+    # 注意：只暴露 include/ 整个目录。bk_idk 的 include/soc/bk7258/soc.h
+    # 依赖 sdkconfig.h（bk_idk 自家生成），暂时不要在 Zephyr 代码里 include 它，
+    # 否则会报 fatal error: sdkconfig.h。需要时按 §15.6 单独处理。
+    zephyr_include_directories(${CMAKE_CURRENT_LIST_DIR}/include)
+    return()        # ★ 关键：立即返回，跳过下面的 ARMINO 逻辑
 endif()
+
+# ───────── 以下是 bk_idk 原 ARMINO 构建入口（原样保留，不要改）─────────
+cmake_minimum_required(VERSION 3.5)
+project(beken-armino C CXX ASM)
+# ... 原文件的所有内容保持不变 ...
 ```
 
-> ⚠️ **千万不要直接在原 `CMakeLists.txt` 末尾追加这段**。bk_idk 原 `CMakeLists.txt` 是它自己构建系统的入口，会被它的逻辑污染。新建一个独立的 Zephyr 专用文件——但 Zephyr Module 约定入口必须是 `CMakeLists.txt`。
+**几个关键点**：
+
+1. **守卫用 `DEFINED ZEPHYR_BASE`**：Zephyr 调用模块 CMakeLists 时一定会预定义 `ZEPHYR_BASE` 这个变量；而 bk_idk 自己的 ARMINO 构建不会定义它。这是区分两个调用方的最可靠开关。
+2. **`return()` 不能省**：没有它的话，Zephyr 会继续往下走，撞到 `armino_build_*` 函数调用就崩。
+3. **用 `${CMAKE_CURRENT_LIST_DIR}` 而不是硬编码路径**：模块被 west clone 到 `modules/hal/beken/`，绝对路径在每台机器上不同，`CMAKE_CURRENT_LIST_DIR` 总是指向"当前 CMakeLists 所在目录"，跨机器可移植。
+4. **只暴露 `include/`**：bk_idk 的 `src/`、`middleware/`、`components/` 都依赖 sdkconfig.h 和 armino 框架，**不要**往 Zephyr 这边塞。我们只要纯寄存器定义头。
+
+> ⚠️ **为什么不新建独立文件？** Zephyr Module 约定 `module.yml` 的 `cmake: .` 字段指向的就是模块根 `CMakeLists.txt`，无法改名为别的。所以只能"改造原文件 + 守卫"，不能"另起炉灶"。
 >
-> **解法**：把原 `CMakeLists.txt` 重命名为 `CMakeLists.bk_original.txt`（归档），然后新建上面的 Zephyr 版本。或者用 CMake 的 `if(NOT DEFINED ZEPHYR_BASE)` 守卫切换两个构建路径。
+> 💡 **可替代做法**：如果你不想动原 CMakeLists（怕影响 bk_idk 自己的构建），可以把原 CMakeLists 改名为 `CMakeLists.armino.txt`，然后新建一个根 CMakeLists 同时 include 两者。但这样多一层间接，新手不推荐——守卫式更简单直观。
+
+> 💡 **验证守卫生效**：完成 §15.5 的 `west update` 后，可以在 Zephyr 工程里跑一次 `west build`，看日志里有没有 `Found module: hal_beken`，且**没有** `Unknown CMake command "armino_build_*"` 类错误，就说明守卫工作正常。
 
 #### `Kconfig` —— 模块 Kconfig 入口
 
@@ -1615,7 +1751,8 @@ config SYS_CLOCK_HW_CYCLES_PER_SEC
 |---|---|---|
 | `west update` 报 `unrecognized project: hal_beken` | west.yml 缩进错 / 缺 remote | 检查 YAML 缩进，确认 remote 已声明 |
 | 编译日志没出现 `Found module: hal_beken` | `zephyr/module.yml` 路径不对 | 必须在 `<模块根>/zephyr/module.yml`，不是根目录 |
-| `fatal error: soc/bk7258/reg_base.h: No such file` | CMakeLists 没暴露 include 目录 | 检查 `zephyr_include_directories(${ZEPHYR_BK_IDK_MODULE_DIR}/include)` |
+| `Unknown CMake command "armino_build_*"` 进入bk_idk 构建阶段 | CMakeLists 缺守卫 / 守卫里漏 `return()` | 按 §15.3 在原 CMakeLists 顶部加 `if(DEFINED ZEPHYR_BASE) ... return() endif()` |
+| `fatal error: soc/bk7258/reg_base.h: No such file` | CMakeLists 没暴露 include 目录 | 检查 `zephyr_include_directories(${CMAKE_CURRENT_LIST_DIR}/include)` |
 | `fatal error: sdkconfig.h: No such file` | include 了 bk_idk 不该 include 的头（如 `soc.h`） | 暂时不要 include bk_idk 的 `soc.h`，只 include `reg_base.h` 等无依赖头 |
 | `#error` 关于 `CONFIG_CPU_HAS_FPU` 等 | bk_idk 的头覆盖了 Zephyr 的 Kconfig 宏 | 给 bk_idk 的 `#include "sdkconfig.h"` 加 `#ifdef` 守卫，或按 §15.7 单独导出 |
 
