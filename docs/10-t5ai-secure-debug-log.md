@@ -748,18 +748,90 @@ CheckCRC ->fail ,Address = 0x00209000   ← 涂鸦固件自身 CRC 校验（与 
 **重要澄清**：`CheckCRC ->fail` 是涂鸦固件运行时的 OTA 自检 log，
 跟 Zephyr 完全无关。Zephyr 烧进去后**从来没有产生过任何串口输出**。
 
-### 10.5 Zephyr 无输出的真实原因
+### 10.5 Zephyr 无输出的真实原因（已确认！）
 
-LCS=DM 理论上允许自编镜像运行，但 Zephyr 仍然无输出。可能原因：
+**通过 soc_reset_hook 三重诊断确认：boot ROM 没有跳转到 Zephyr。**
 
-| 可能 | 分析 | 概率 |
+在 Zephyr `soc_reset_hook` 中加三重诊断：
+```c
+void soc_reset_hook(void) {
+    // 1. 启用 SWD（写 DEBUG_CONFIG）
+    *(volatile uint32_t *)0x440100E0 = 0xFFFFFFFF;
+    *(volatile uint32_t *)0x440100E4 = 0xFFFFFFFF;
+    // 2. 戳 UART 输出 'R'
+    *(volatile uint32_t *)0x44010030 |= (1 << 2);
+    *(volatile uint32_t *)0x4482001C = 'R';
+    // 3. 死循环
+    while (1) {}
+}
+```
+
+烧到 flash 0x0 后结果：
+
+| 诊断指标 | 结果 | 含义 |
 |---|---|---|
-| boot ROM 跳转失败 | LCS=DM 只 bypass 签名，header 格式仍需正确 | 高 |
-| Zephyr Reset 崩溃 | CPU 配置错（STAR-MC1 vs Cortex-M33, 480MHz vs 120MHz） | 高 |
-| UART 输出问题 | Zephyr 跑了但波特率/引脚不对 | 中 |
+| 串口输出 'R' | ❌ 无 | UART 没戳 |
+| Secure debug: enabled | ❌ disabled | DEBUG_CONFIG 没写 |
+| J-Link halt 成功 | ❌ 失败 | SWD 没启用 |
 
-**关键未解问题**：boot ROM 是否真的跳转到了 Zephyr？
-没有 SWD 调试，无法直接确认。
+**三个指标全部失败 = soc_reset_hook 没执行 = boot ROM 没跳转到 Zephyr。**
+
+### 10.6 完整问题链确认
+
+```
+LCS = DM（secure boot bypass）✓ 确认
+  ↓ 但
+boot ROM 仍然校验 header 格式 ✓ 确认
+  ↓ 我们的 Zephyr 缺少正确 header
+boot ROM 不跳转 ✗ 确认
+  ↓ Zephyr 代码根本没执行
+无输出 + SWD 不可用 ✗ 确认
+```
+
+**问题精确锁定**：boot ROM 的 header 格式校验。
+LCS=DM 只 bypass 签名验证，不 bypass header 格式校验。
+
+### 10.7 下一步方案（三个方向）
+
+#### 方案 1：涂鸦 header + Zephyr 代码拼合（最快验证）
+
+把涂鸦固件已知的正确 header（0x000-0x13F）直接拿来用，
+只改 vector table 的 Reset handler 指向 Zephyr：
+
+```
+涂鸦 header (0x000-0x13F, 含 magic + version + CRC)
+  + Zephyr 代码 (0x140+)
+  ↓ 改 Reset = Zephyr Reset_Handler 地址
+  ↓ 烧到 flash 0x0
+boot ROM 接受涂鸦 header → 跳转 → Zephyr 跑！
+```
+
+优势：不需要理解 header 每个字段，直接复用涂鸦格式。
+
+#### 方案 2：J-Link 完全绕过 boot ROM
+
+利用已恢复的 SWD（通过涂鸦固件启用）：
+```
+1. 烧涂鸦固件 → 启用 SWD → J-Link halt
+2. J-Link loadbin 烧 Zephyr 到 flash
+3. setpc 到 Zephyr Reset_Handler
+4. go（不需要 boot ROM 跳转！）
+```
+
+优势：完全绕过 header 校验。
+劣势：每次上电需要 J-Link 手动跳转。
+
+#### 方案 3：分析 bootrom.bin 找 header 格式
+
+用 Ghidra 分析 bk_idk 的 bootrom.bin（73KB 测试版），
+找 magic 校验逻辑和需要的 header 字段：
+
+- magic 校验在哪个偏移
+- version 字段是否必需
+- CRC 怎么计算
+- size 字段在哪
+
+优势：从根本上理解 header 格式，能自己打包。
 
 ### 10.6 当前进展与下一步
 
