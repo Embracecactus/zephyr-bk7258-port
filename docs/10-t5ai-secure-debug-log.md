@@ -850,27 +850,163 @@ LR = 02055679                       ← 在 app 代码区域
 - 寄存器 `DEBUG_CONFIG1` (0x440100E4) = 0 → debug 禁用
 - 这可能是 boot ROM 或涂鸦固件在启动时设置的
 
-#### 现在能做什么
+#### 看门狗超时问题
 
-SWD 恢复后，以下全部可用：
-1. **halt CPU** + 读寄存器（PC/SP/LR 全可读）
-2. **加载 ELF** 到 flash/SRAM 调试
-3. **设断点** + 单步执行
-4. **dump boot ROM**（0x06000000，之前读不到）
-5. **读 flash** 验证镜像
-6. **实时调试 Zephyr**（找崩溃点）
+初次 halt 成功后过几秒，CPU 被**看门狗超时复位**（PC 变成全 0）。
+涂鸦固件的独立看门狗（IWDT）在 halt 时继续运行。
+
+解决：在涂鸦固件中禁用看门狗 + 持续重新启用 SWD：
+```c
+// 禁用看门狗
+*(volatile uint32_t *)0x44000600 = 0;  // AON_WDT
+*(volatile uint32_t *)0x44800000 = 0;  // WDT
+
+// while(1) 里持续操作
+while (1) {
+    *dbg0 = 0xFFFFFFFF;  // 持续启用 SWD
+    *aon_wdt = 0;        // 持续禁用看门狗
+}
+```
+
+**但代码禁用不彻底**——涂鸦固件可能在别处重新启用 IWDT。
+最终解决：用 **J-Link Commander Script** 在 halt 后**立即**写寄存器禁用看门狗。
+
+#### 完整调试流程（Commander Script）
+
+创建 `debug.txt`：
+```
+halt
+w4 0x44000600 0           # 禁用 AON_WDT
+w4 0x44800000 0           # 禁用 WDT
+mem32 0x02000000 4        # 读 Flash
+mem32 0x4B1007C8 4        # 读 Dubhe LCS
+mem32 0x440100E0 4        # 读 DEBUG_CONFIG
+savebin bootrom.bin 0x06000000 0x20000  # dump boot ROM
+regs
+```
+
+在涂鸦固件输出 `SWD enabled!` 后立即执行：
+```cmd
+JLink.exe -device CORTEX-M33 -if SWD -speed 1000 ^
+  -autoconnect 1 -CommanderScript debug.txt
+```
+
+**一条命令完成全部操作**——halt → 禁用看门狗 → 读内存 → dump。
+
+#### 最终读取结果
+
+成功读到的数据：
+
+| 地址 | 读到 | 含义 |
+|---|---|---|
+| `0x02000000` | `28030000 020001C1` | Flash vector table：SP=0x28030000, Reset=0x020001C1（涂鸦 bootloader） |
+| `0x4B1007C8` | `00000001` | Dubhe LCS = 1 = **DM（开发模式）** 最终确认 ✓ |
+| `0x440100E0` | `FFFFFFFF` | DEBUG_CONFIG0 = 我们写入的值（SWD 已启用） |
+| `0x06000000` | `FFFFFFFF...` | **boot ROM 全 0xFF（读不到）** |
+
+#### boot ROM 读不到的原因
+
+boot ROM（0x06000000）通过 SWD 读到的全是 0xFF——这是**芯片硬件总线设计**：
+
+```
+CPU ←→ ICODE（指令总线）←→ Boot ROM ✓  (CPU 能执行)
+J-Link ←→ AHB-AP ←→ DATA（数据总线）←×← Boot ROM (调试器读不到)
+```
+
+Boot ROM 只连指令总线，不连数据总线。不是安全保护，是物理设计。
+**dump boot ROM 的唯一方法**：让 CPU 执行代码从 ROM 拷贝到 SRAM。
+
+### 10.8 SWD 调试总结
+
+#### 最终状态
+
+| 能力 | 状态 | 说明 |
+|---|---|---|
+| halt CPU | ✅ | 通过涂鸦固件启用 DEBUG_CONFIG |
+| 读 Flash | ✅ | 验证镜像内容 |
+| 读 SRAM | ✅ | 看运行时数据 |
+| 读外设寄存器 | ✅ | DEBUG_CONFIG/Dubhe/SYS_REG |
+| 读 OTP/LCS | ✅ | Dubhe+0x7C8 = LCS 镜像 |
+| 读 boot ROM | ❌ | 硬件总线限制（ROM 只连 ICODE） |
+| 写 Flash | ✅ | loadfile 烧录 |
+| 设断点 | ✅ | 8 个硬件断点 |
+| 单步 | ✅ | step 命令 |
+
+#### SWD 锁定机制完整图景
+
+```
+┌────────────────────────────────────────────┐
+│  BK7236/T5AI SWD 锁定真相                   │
+├────────────────────────────────────────────┤
+│                                            │
+│  锁定来源：DEBUG_CONFIG0/1 寄存器 = 0       │
+│  （不是 EFUSE！不是 LCS！不是 TrustZone！）  │
+│                                            │
+│  寄存器地址：                               │
+│    0x440100E0 (sys_debug_config0)          │
+│    0x440100E4 (sys_debug_config1)          │
+│                                            │
+│  启用方法：                                 │
+│    写 0xFFFFFFFF 到两个寄存器               │
+│    Secure debug: disabled → enabled        │
+│                                            │
+│  谁设置的？                                 │
+│    boot ROM 或涂鸦固件在启动时清零          │
+│                                            │
+│  限制：                                     │
+│    需要 CPU 先跑起来才能写寄存器            │
+│    不能从 reset 直接启用（需要借助固件）     │
+│                                            │
+└────────────────────────────────────────────┘
+```
+
+#### 借助涂鸦固件实现 SWD 的方法
+
+由于 DEBUG_CONFIG 需要 CPU 执行代码才能写，**不能从 reset 直接启用 SWD**。
+解决方案：在涂鸦固件 `user_main` 里加代码：
+
+```c
+void user_main(void) {
+    tal_log_init(...);
+
+    // 启用 SWD
+    *(volatile uint32_t *)0x440100E0 = 0xFFFFFFFF;
+    *(volatile uint32_t *)0x440100E4 = 0xFFFFFFFF;
+
+    // 禁用看门狗
+    *(volatile uint32_t *)0x44000600 = 0;
+    *(volatile uint32_t *)0x44800000 = 0;
+
+    // 死循环保持 SWD 可用
+    while (1) {
+        *(volatile uint32_t *)0x440100E0 = 0xFFFFFFFF;
+        *(volatile uint32_t *)0x44000600 = 0;
+    }
+}
+```
+
+烧录涂鸦 QIO bin，启动后 SWD 可用，J-Link 可 halt。
 
 ---
 
 ## 11. 学到的知识总结
 
-虽然没破解 SWD，但这次调查学到了**完整的 IoT 芯片安全机制**：
+### 11.1 ★ 最重要的教训：SWD 锁是软件寄存器，不是硬件永久锁 ★
 
-### 11.1 ARM TrustZone 安全架构
+整个调查走了最大弯路：**花了数小时排查 EFUSE/TrustZone/LCS，最后发现只是两个寄存器**。
 
-- **DAP / AHB-AP / CPU Debug Logic** 三层调试架构
-- DAP 通不代表能 halt CPU（调试逻辑可能被禁用）
-- Secure debug 需要证书认证
+| 陷阱 | 真相 |
+|---|---|
+| "Secure debug: disabled" 看起来像 EFUSE 锁 | 实际是 `DEBUG_CONFIG0` 寄存器 = 0 |
+| 擦除 flash 后 SWD 不工作 | boot ROM 每次启动重置 DEBUG_CONFIG |
+| LCS 推断错误 | 行为推断遗漏了"软件寄存器"这个可能 |
+
+**根本原因**：DEBUG_CONFIG0/1 寄存器（0x440100E0/E4）= 0 → debug 禁用。
+写 0xFFFFFFFF → secure debug enabled → J-Link 完全可用。
+
+**教训**：遇到调试锁定，**先查芯片的系统寄存器**，不要一上来就猜 EFUSE/TrustZone。
+
+### 11.2 ARM TrustZone 安全架构
 
 ### 11.2 一次性编程存储（OTP/EFUSE）
 
