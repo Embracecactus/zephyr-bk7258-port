@@ -787,6 +787,79 @@ LCS=DM 理论上允许自编镜像运行，但 Zephyr 仍然无输出。可能�
    - 不依赖 Zephyr 任何初始化
    - 验证 boot ROM 是否跳转到我们的代码
 
+### 10.7 ★ SWD 调试恢复（重大突破）★
+
+**通过修改涂鸦固件启用 SWD，成功恢复 J-Link 调试！**
+
+#### 发现过程
+
+bk_idk 源码中找到 debug 控制寄存器（`sys_ll.h:5959`）：
+```
+sys_debug_config0 @ 0x440100E0  (SOC_SYS_REG_BASE + 0x38*4)
+sys_debug_config1 @ 0x440100E4  (SOC_SYS_REG_BASE + 0x39*4)
+```
+
+在涂鸦固件 `user_main()` 中加代码：
+```c
+volatile uint32_t *dbg0 = (volatile uint32_t *)0x440100E0;
+volatile uint32_t *dbg1 = (volatile uint32_t *)0x440100E4;
+
+// 读当前值
+PR_NOTICE("DEBUG_CONFIG0 = 0x%08x", *dbg0);  // = 0x00000000
+
+// 启用所有 debug 功能
+*dbg0 = 0xFFFFFFFF;
+*dbg1 = 0xFFFFFFFF;
+
+// 死循环等 J-Link
+while (1) {}
+```
+
+#### 实际结果
+
+串口输出：
+```
+DEBUG_CONFIG0 = 0x00000000        ← 原来 debug 被禁用！
+DEBUG_CONFIG1 = 0x00000000
+After enable: DEBUG_CONFIG0 = 0xffffffff
+After enable: DEBUG_CONFIG1 = 0xffffffff
+SWD enabled! Connect J-Link NOW and halt!
+```
+
+J-Link 连接结果：
+```
+Secure debug: enabled              ← ★ 从 disabled 变成 enabled！
+J-Link> halt
+PC = 08068580, CycleCnt = 20FA99D1 ← ★ halt 成功！
+SP = 2809F698, MSP = 2809F698
+LR = 02055679                       ← 在 app 代码区域
+```
+
+#### 核心发现
+
+**SWD 锁不是 EFUSE 永久锁，是软件寄存器锁！**
+
+| 之前认为 | 实际 |
+|---|---|
+| EFUSE 永久锁 | ❌ **软件寄存器锁** |
+| LCS 导致 | ❌ **DEBUG_CONFIG0/1 寄存器** |
+| 无法恢复 | ✅ **写 0xFFFFFFFF 即恢复** |
+
+整个 SWD 调试锁定的根源：
+- 寄存器 `DEBUG_CONFIG0` (0x440100E0) = 0 → debug 禁用
+- 寄存器 `DEBUG_CONFIG1` (0x440100E4) = 0 → debug 禁用
+- 这可能是 boot ROM 或涂鸦固件在启动时设置的
+
+#### 现在能做什么
+
+SWD 恢复后，以下全部可用：
+1. **halt CPU** + 读寄存器（PC/SP/LR 全可读）
+2. **加载 ELF** 到 flash/SRAM 调试
+3. **设断点** + 单步执行
+4. **dump boot ROM**（0x06000000，之前读不到）
+5. **读 flash** 验证镜像
+6. **实时调试 Zephyr**（找崩溃点）
+
 ---
 
 ## 11. 学到的知识总结
