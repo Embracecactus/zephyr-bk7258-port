@@ -1114,6 +1114,91 @@ void user_main(void) {
 
 烧录涂鸦 QIO bin，启动后 SWD 可用，J-Link 可 halt。
 
+### 10.9 BKFIL 烧录方案全部失败记录
+
+尝试了多种方案让 Zephyr 跑在 flash 0x10000，全部失败：
+
+| 方案 | 结果 | 原因 |
+|---|---|---|
+| 烧完整 QIO bin + 烧 Zephyr @0x10000 | ❌ 无输出 | Zephyr 的 64K erase 擦了 0x0 的 bootloader |
+| 先烧 Zephyr @0x10000 + 再烧 QIO bin @0x0 | ❌ 涂鸦 app 跑了 | QIO bin 1.8MB 覆盖了 0x10000 的 Zephyr |
+| 先烧 Zephyr @0x10000 + 再烧 64KB bootloader @0x0 | ❌ 无输出 | 64KB 缺少后续校验数据（partition/CRC/RF calib） |
+| 合并 QIO bin + dd 写入 Zephyr | ❌ 无输出 | CRC 块化被修改破坏 |
+| J-Link loadbin 到 flash | ❌ 无 flash driver | J-Link 没有 BK7236 flash 驱动 |
+
+#### BKFIL 64K erase 行为
+
+BKFIL 烧录时**总是先做 64K erase**，擦除 flash 第一个 64K block（0x0-0xFFFF），
+不管 file_startAddr 是多少：
+
+```
+file_startAddr : 0x00010000
+Start 4K Erase          ← 擦烧录地址的 4K sector
+Start 64K Erase         ← 总是擦 0x0-0xFFFF（第一个 64K block）
+```
+
+这意味着**任何 BKFIL 烧录都会擦除 bootloader 区域**。
+只有烧到 0x0 的文件能恢复 bootloader。
+
+#### 正确顺序的发现
+
+如果**反过来**（先 Zephyr 后 QIO bin），理论上可行：
+```
+1. 烧 Zephyr @0x10000 → 64K erase 擦 0x0-0xFFFF（无所谓）→ Zephyr 写入 0x10000
+2. 烧 QIO bin @0x0    → 64K erase 擦 0x0-0xFFFF（不影响 0x10000）→ 写 0x0
+```
+
+但 QIO bin 是完整的 1.8MB（0x0-0x1C9100），烧到 0x0 时**覆盖了 0x10000 的 Zephyr**。
+
+#### 只烧 64KB bootloader 的尝试
+
+提取 QIO bin 的前 64KB 作为 bootloader-only：
+```bash
+dd if=QIO.bin of=bootloader_only.bin bs=65536 count=1
+```
+
+烧 Zephyr @0x10000 + bootloader_only @0x0 → 无输出。
+原因：bootloader 启动时校验整个 flash 完整性（CRC、partition table、RF 校准等），
+64KB 缺少这些后续数据导致校验失败，bootloader 不输出直接挂起。
+
+#### 唯一可行方案：嵌入 Zephyr 到涂鸦固件
+
+在涂鸦固件 `user_main` 里用涂鸦的 flash API 把 Zephyr 写到 flash 0x10000，
+然后跳转执行。这样绕过 BKFIL 的擦除限制。
+
+```
+1. 把 Zephyr bin（9KB）转成 C 数组嵌入涂鸦固件
+2. user_main 里：
+   a. 启用 SWD
+   b. 用 flash erase + write API 写 Zephyr 到 0x10000
+   c. 跳转到 Zephyr Reset_Handler
+3. 编译 + 烧涂鸦 QIO bin（含 Zephyr 数据）
+4. 板子启动 → 涂鸦固件 → 写 Zephyr 到 flash → 跳转
+```
+
+### 10.10 UART 改用 UART1
+
+UART0 被 BKFIL 下载占用。soc_reset_hook 改用 UART1 输出：
+
+| UART | 基地址 | 时钟 bit | 引脚 | 用途 |
+|---|---|---|---|---|
+| UART0 | 0x44820000 | bit 2 | 下载口 | BKFIL 下载 |
+| **UART1** | **0x45830000** | **bit 10** | **TX=P00, RX=P01** | **Zephyr 输出** |
+
+```c
+// soc_reset_hook 改用 UART1
+#define BK_UART1_BASE       0x45830000U
+#define BK_UART1_FIFO_PORT  (BK_UART1_BASE + 0x07U * 4U)  // 0x4583001C
+#define BK_UART1_cken_BIT   (1U << 10)
+
+// 开 UART1 时钟
+*clk_en |= BK_UART1_cken_BIT;
+// 戳 UART1 FIFO
+*fifo = 'R';
+```
+
+来源：bk_idk sys_ll.h:1164 `uart1_cken` bit[10]
+
 ---
 
 ## 11. 学到的知识总结
