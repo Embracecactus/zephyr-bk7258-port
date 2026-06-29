@@ -734,51 +734,58 @@ flash0: flash@2010000 {
 
 ### 10.4 烧录测试结果
 
-烧涂鸦 QIO bin 到 0x0 + Zephyr app 到 0x10000，串口输出：
+烧涂鸦 QIO bin 到 0x0 + Zephyr app 到 0x10000，**Zephyr 串口无任何输出**。
 
+之前看到的以下 log 来自**涂鸦 QIO 固件运行**（不是 Zephyr）：
 ```
-sys_hal_early_init success              ← bootloader 初始化成功
-write 0x44820010=0x2c1b                 ← 配置 UART0
-use_apll_set_baudrate success           ← 波特率设置成功
+sys_hal_early_init success              ← 涂鸦 bootloader
+write 0x44820010=0x2c1b                 ← 涂鸦 bootloader 配置 UART0
+use_apll_set_baudrate success           ← 涂鸦 bootloader
 ================
-CheckCRC ->fail ,Address = 0x00209000   ← ★ app CRC 校验失败！
+CheckCRC ->fail ,Address = 0x00209000   ← 涂鸦固件自身 CRC 校验（与 Zephyr 无关）
 ```
 
-### 10.5 CRC 失败分析
+**重要澄清**：`CheckCRC ->fail` 是涂鸦固件运行时的 OTA 自检 log，
+跟 Zephyr 完全无关。Zephyr 烧进去后**从来没有产生过任何串口输出**。
 
-bootloader 在校验 app 区域（0x10000-0x209000）的 CRC 时失败。
+### 10.5 Zephyr 无输出的真实原因
 
-原因：
-- 涂鸦原始 app 从 0x10000 到 0x209400（~2MB）
-- Zephyr app 只有 9KB（0x10000-0x12600）
-- 0x12600-0x209000 被擦除成 0xFF
-- bootloader 校验整个 app 范围的 CRC，数据不一致 → 失败
+LCS=DM 理论上允许自编镜像运行，但 Zephyr 仍然无输出。可能原因：
+
+| 可能 | 分析 | 概率 |
+|---|---|---|
+| boot ROM 跳转失败 | LCS=DM 只 bypass 签名，header 格式仍需正确 | 高 |
+| Zephyr Reset 崩溃 | CPU 配置错（STAR-MC1 vs Cortex-M33, 480MHz vs 120MHz） | 高 |
+| UART 输出问题 | Zephyr 跑了但波特率/引脚不对 | 中 |
+
+**关键未解问题**：boot ROM 是否真的跳转到了 Zephyr？
+没有 SWD 调试，无法直接确认。
 
 ### 10.6 当前进展与下一步
 
 ```
-✅ 涂鸦 bootloader 能跑（详细 boot log）
-✅ bootloader 初始化硬件成功（UART、SPI、时钟）
-✅ bootloader 找到了 0x10000 处的 magic
-❌ bootloader app CRC 校验失败（最后障碍）
+✅ LCS=DM 确认（secure boot 可 bypass）
+✅ 涂鸦 bootloader 能跑（但只跑它自己，不跳 Zephyr）
+✅ UA bin 格式分析（magic @ 0x100, 无 CRC 块化）
+❌ Zephyr 烧进去无任何输出（boot ROM 是否跳转未知）
 ```
 
 下一步方向（按优先级）：
 
-1. **Ghidra 分析 bootloader CRC 逻辑**
-   - 加载 QIO bin 0x0-0xFFFF 到 Ghidra
-   - 搜索 "CheckCRC" 字符串
-   - 找 CRC 校验代码，理解算法和存储位置
-   - 要么给 Zephyr 加正确 CRC，要么 patch bootloader 跳过
+1. **用 Ghidra 分析 boot ROM 跳转逻辑**
+   - boot ROM 在什么条件下跳转到 0x0（或 0x10000）
+   - 是否需要特定 header 字段（不只是 magic）
+   - 在 UA bin 中找 boot ROM 读取的 header 结构
 
-2. **验证 CRC 范围**
-   - 分析 app header 是否有大小字段
-   - 可能 bootloader 读 header 里的 size，只校验实际大小
+2. **修正 Zephyr CPU 配置**
+   - 改 CONFIG_CPU_CORTEX_M33 → STAR-MC1（如果 Zephyr 支持）
+   - 改 SYS_CLOCK_HW_CYCLES_PER_SEC 120MHz → 480MHz
+   - 确保 Reset_Handler 不会在早期初始化崩溃
 
-3. **patch bootloader**
-   - 找到 CRC 失败的分支跳转
-   - 改成 always skip（跳过 CRC 失败处理）
-   - 需要重新计算 bootloader 自身的 CRC 块化
+3. **简化诊断**
+   - 写一个最小的裸 Reset_Handler（纯汇编戳 UART）
+   - 不依赖 Zephyr 任何初始化
+   - 验证 boot ROM 是否跳转到我们的代码
 
 ---
 
