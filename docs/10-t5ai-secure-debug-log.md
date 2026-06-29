@@ -27,12 +27,22 @@ Zephyr 镜像通过 BKFIL 烧录到 0x0 后，串口**无任何输出**。
 
 ## 1. 硬件身份核实
 
-### 第一个误判
+### 1.1 三个层面的身份
 
-最初以为芯片是 **BK7258**（Cortex-M33, 120MHz）。
-Zephyr 移植按这个假设配置，但烧录后无反应。
+芯片身份有**三个不同层面**，容易混淆：
 
-### 真相浮出水面
+| 层面 | 值 | 来源 | 可靠度 |
+|---|---|---|---|
+| **Marketing 名** | 涂鸦 T5AI / Beken BK7258 | 产品包装/丝印 | 营销名称，可能跟芯片 ID 不同 |
+| **芯片 ID** | **BK7236** | BKFIL 通过 boot ROM 协议读取 | 硬件事实 |
+| **CPU 核心** | **ARM China STAR-MC1 r1p0** | J-Link 通过 SWD 读 CPUID | 硬件事实 |
+
+### 1.2 初始误判
+
+Zephyr 移植最初按 **Cortex-M33 + 120MHz** 配置（基于"BK7258"的 marketing 资料）。
+烧录后无反应——因为实际 CPU 核心和频率都不同。
+
+### 1.3 BKFIL 芯片 ID 确认
 
 BKFIL 烧录 log 第一行就是关键证据：
 
@@ -40,10 +50,10 @@ BKFIL 烧录 log 第一行就是关键证据：
 Current Chip is : BK7236
 ```
 
-BKFIL 通过 UART 握手从 boot ROM 读出芯片 ID —— **实际是 BK7236**。
-BK7236 和 BK7258 是同系列，寄存器地址相同（FLASH=0x02000000, SRAM=0x28000000, UART0=0x44820000），但 CPU 核心不同。
+BKFIL 通过 UART 握手从 boot ROM 读出芯片 ID —— **BK7236**（不是 BK7258）。
+BK7236 和 BK7258 是同系列，寄存器地址相同（FLASH=0x02000000, SRAM=0x28000000, UART0=0x44820000）。
 
-### CPU 核心确认
+### 1.4 J-Link CPUID 确认
 
 用 J-Link connect 读 CPUID（详见第 4 节），得到：
 
@@ -53,15 +63,60 @@ Implementer = 0x63 (ARM China)   ← 不是标准 ARM UK！
 Found STAR r1p0, Little endian
 ```
 
-**CPU 是 ARM China STAR-MC1**（Armv8-M Mainline），不是标准 Cortex-M33：
-- 频率高达 **480 MHz**（不是假设的 120MHz）
-- 双精度 FPU
-- 16 KB ITCM + 16 KB DTCM
-- 内置 TrustZone
-- SIMD DSP 指令
+**CPU 核心 = ARM China STAR-MC1**（不是标准 Cortex-M33）：
 
-**教训**：芯片 marketing 名（BK7258/T5AI）跟实际芯片 ID（BK7236）可能不同。
-做移植前必须先通过工具确认芯片 ID，不能只看丝印。
+| 对比项 | Cortex-M33（假设） | STAR-MC1（实际） |
+|---|---|---|
+| Implementer | 0x41 (ARM UK) | **0x63 (ARM China)** |
+| 核心名 | Cortex-M33 | **STAR-MC1 r1p0** |
+| 频率 | 假设 120MHz | **480 MHz** |
+| 性能 | ~1.5 CoreMark/MHz | **3.84 CoreMark/MHz** |
+| FPU | 可选 | 双精度 |
+| ITCM/DTCM | 可配置 | 16KB + 16KB |
+| TrustZone | 可选 | 内置 |
+| 指令集 | ARMv8-M Thumb-2 | ARMv8-M Thumb-2（兼容） |
+
+规格书也确认：*"Armv8-M **STAR-MC1** MCU，频率高达 480 MHz"*
+
+### 1.5 STAR-MC1 与 Cortex-M33 的关系
+
+```
+ARMv8-M Mainline 架构（共同基础）
+  ├── ARM UK 设计
+  │     └── Cortex-M33 / Cortex-M35P / Cortex-M55
+  └── ARM China（安谋中国）设计
+        └── STAR-MC1 / STAR-MC2
+```
+
+- **架构兼容**：都是 ARMv8-M，Thumb-2 指令集相同
+- **核心不同**：CPUID 不同，微架构不同，性能不同
+- **Zephyr 影响**：可能需要专门的 STAR-MC1 支持（不能直接用 Cortex-M33 配置）
+
+### 1.6 对 Zephyr 移植的影响
+
+Zephyr 当前配置（错误）：
+
+```kconfig
+# 假设的配置
+CONFIG_CPU_CORTEX_M33=y          # 应该是 STAR-MC1
+CONFIG_SYS_CLOCK_HW_CYCLES_PER_SEC=120000000   # 应该是 480000000
+```
+
+实际需要：
+- CPU 核心：STAR-MC1（ARMv8-M Mainline，指令集兼容 Cortex-M33）
+- 频率：480 MHz
+- I-Cache：32 KB, 512 Sets, 32 Bytes/Line, 2-Way
+- D-Cache：16 KB, 128 Sets, 32 Bytes/Line, 4-Way
+
+**注意**：即使 boot ROM header 格式搞定了，Zephyr CPU 配置错误也会导致
+早期初始化崩溃（时钟树、缓存配置、MPU 设置等）。
+
+### 1.7 教训
+
+1. **芯片 marketing 名 ≠ 芯片 ID**：BK7258 是 marketing 名，BK7236 是芯片 ID
+2. **同系列不同核心**：BK7258/BK7236 可能用不同的 CPU 核心
+3. **Cortex-M33 ≠ STAR-MC1**：架构兼容但核心不同，CPUID 不同
+4. **做移植前先确认 CPUID**：用 J-Link 读 CPUID 是最可靠的方法
 
 ---
 
