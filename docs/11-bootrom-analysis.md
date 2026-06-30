@@ -107,21 +107,66 @@ cTrL 结构体 +0x10 处的小函数：
                       └→ "Start Primary Boot" → 跳转主固件
 ```
 
-## 复现方法
+## 追加发现: t5ai_bootloader（生产环境用）
+
+**bootrom.bin 只用于 TFM secure boot 测试。生产固件使用 t5ai_bootloader.bin**。
+
+两者是完全不同的启动方案：
+
+| 项目 | bootrom.bin | t5ai_bootloader.bin |
+|------|-----------|-------------------|
+| 用途 | TFM 安全启动 | 涂鸦 T5AI 生产 |
+| 偏移 0x100 | `"bootrom ver1.1"` | 分区表 (0x29800000) |
+| 偏移 0x110 | 全零 | `"BK7236\0\x10"` (MASK ROM 校验) |
+| 代码起始 | 0x120 | 0x150 |
+| 跳转目标 | 主固件 0x2804XXXX | App 0x02010000 (flash XIP) |
+
+### 后续实测：Tuya bootloader 可被替换
+
+后续已经用自制最小 bootloader 验证：BootROM 并不强依赖 Tuya bootloader 本体，只要 flash 0x0 的 bootloader 区域满足格式要求即可启动。
+
+已验证格式：
+
+| 项 | 值 |
+|---|---|
+| bootloader logical base | `0x02000000` |
+| vector table logical offset | `0x000` |
+| bootloader magic logical offset | `0x100` |
+| bootloader magic physical offset | `0x110` |
+| bootloader magic | `BK7236\x10\x00` |
+| logical bootloader size | `0x10000` |
+| CRC-expanded physical size | `0x11000` |
+| 输出验证 | UART1 循环打印自定义签名 |
+
+详见 [12-custom-bootloader.md](12-custom-bootloader.md)。
+
+### t5ai_bootloader app header 格式
+
+bootloader 读取 app (flash 0x10000) 的 header 并校验:
+
+```
+偏移       | 字段
+0x000-0x0FF | ARM 向量表 (SP=0x2809F700, Reset=0x0205XXXX)
+0x100-0x107 | Magic "BK7236\0\0" (8 字节)
+0x108-0x13F | 扩展中断向量 (IRQ 66-79)
+0x140-0x1FF | 填充 / YA header 扩展字段
+0x200+      | App 代码
+```
+
+关键约束:
+- Magic 必须是 8 字节 `"BK7236\0\0"` (双 null)，不是旧版的 7 字节
+- SP 必须指向 640KB SRAM 顶部 (0x2809FFFC)，不能与 bootloader 冲突
+- bootloader 还会校验 PATCH_HEADER（magic_ver, bin_type, src_crc32）
+
+### Zephyr 修复工具
 
 ```bash
-# 1. 创建 Ghidra 项目（基地址 0x28000000）
-cd /home/lijian/project/TuyaOpen
-export JAVA_HOME="$HOME/.sdkman/candidates/java/21.0.6-amzn"
-python3.10 -m pyghidra.ghidra_launch \
-    --install-dir /home/lijian/ghidra_12.1.2_PUBLIC \
-    ghidra.app.util.headless.AnalyzeHeadless \
-    /tmp/ghidra_proj bootrom_analysis -overwrite \
-    -import bk_idk/projects/security/secureboot_tfm_test/config/bk7236/bootrom.bin \
-    -processor ARM:LE:32:v8-m \
-    -loader BinaryLoader -loader-baseAddr 0x28000000 -loader-blockName FLASH \
-    -scriptPath /tmp/ghidra_proj -postScript find_boot_header.py
+python3 tools/bk_image_patch.py zephyr_app.bin zephyr_bk7258_patched.bin
 ```
+
+工具位于 `tools/bk_image_patch.py`，自动修正 SP + magic。
+
+## 复现方法
 
 ## 输出文件
 

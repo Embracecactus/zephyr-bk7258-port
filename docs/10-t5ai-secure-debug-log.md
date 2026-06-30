@@ -1161,7 +1161,9 @@ dd if=QIO.bin of=bootloader_only.bin bs=65536 count=1
 原因：bootloader 启动时校验整个 flash 完整性（CRC、partition table、RF 校准等），
 64KB 缺少这些后续数据导致校验失败，bootloader 不输出直接挂起。
 
-#### 唯一可行方案：嵌入 Zephyr 到涂鸦固件
+#### 当时可行方案：嵌入 Zephyr 到涂鸦固件
+
+> 更新：后续已经验证可以自制 bootloader 并由 BootROM 直接启动，详见 [12-custom-bootloader.md](12-custom-bootloader.md)。本节保留为当时调查阶段的失败记录和阶段性方案。
 
 在涂鸦固件 `user_main` 里用涂鸦的 flash API 把 Zephyr 写到 flash 0x10000，
 然后跳转执行。这样绕过 BKFIL 的擦除限制。
@@ -1341,8 +1343,105 @@ UART 波特率计算也依赖正确的时钟配置。
 3. **二进制对比**（找格式差异）
 4. **源码阅读**（bk_idk 提供完整源码）
 
+## 13. 如何继续: boot ROM 跳转逻辑破解（方向 A 完整记录）
+
+### 13.1 问题定义
+
+Zephyr 已经烧到 flash 0x10000，但 boot ROM 不跳转。
+芯片上电后 UART 无输出，soc_reset_hook 的诊断 'R' 没有发出。
+
+### 13.2 方法: Ghidra 反汇编 bootrom.bin + t5ai_bootloader.bin
+
+**第一步**: 确认 chip 实际用的哪个 bootloader。
+
+```bash
+# 两种 bootloader 方案
+# bootrom.bin — TFM secure boot 测试用, 72KB, magic "bootrom ver1.1"
+# t5ai_bootloader.bin — 涂鸦生产用, 64KB, magic "BK7236\0\x10"
+```
+
+发现 **生产固件用的是 t5ai_bootloader.bin**，bootrom.bin 只用于安全测试。两者的 header 格式完全不同（偏移 0x100 分别放 bootrom 名称和分区表）。
+
+**第二步**: 对比能跑的 QIO/UA 固件和 Zephyr 的 header。
+
+```
+对比文件:
+  switch_demo_QIO_1.0.0.bin — 完整 QIO 镜像（bootloader + app 合一）
+  switch_demo_UA_1.0.0.bin — 用户 app（纯 app）
+  t5ai_bootloader.bin — bootloader 二进制
+  zephyr_app.bin — Zephyr 编译产物
+```
+
+工具: `python3 tools/compare_headers.py`（读取各文件前 0x200 字节逐字段对比）
+
+**第三步**: Ghidra 分析 bootloader 的 app 校验逻辑。
+
+```bash
+# 导入 t5ai_bootloader.bin
+python3.10 -m pyghidra.ghidra_launch --install-dir /path/ghidra_12.1.2_PUBLIC \
+  ghidra.app.util.headless.AnalyzeHeadless /tmp/ghidra_proj bootloader_analysis \
+  -import t5ai_bootloader.bin \
+  -processor ARM:LE:32:v8-m \
+  -loader BinaryLoader -loader-baseAddr 0x02000000
+```
+
+关键发现:
+- Reset_Handler @ 0x020001C1 → 初始化硬件 → 调用 main @ 0x02004268
+- Bootloader 字符串含 `PATCH_HEADER_LEN`, `diff2ya_header`, `magic_ver`, `src_crc32`
+- 校验 flow: 读 app 开头 header → 检查 magic_ver → 读 src_crc32 → 读 app_start_addr → CRC 校验 → 跳转
+
+**第四步**: 定位具体的 header 差异。
+
+`python3 tools/compare_header_fields.py` 输出:
+
+| 字段 | UA (能跑的) | Zephyr (不能跑的) |
+|------|------------|-------------------|
+| SP | 0x2809F700 | 0x28001DD8 ✗ |
+| Magic (0x100) | 42 4b 37 32 33 36 00 00 | 42 4b 37 32 33 36 00 02 ✗ |
+| Reset | 0x02052E99 (在代码区) | 0x020106F9 (在代码区) ✓ |
+
+### 13.3 根因（2 个 bug）
+
+**Bug 1: Magic 第 8 字节不为 0**
+
+旧 `bk_image_patch.py` 只写 7 字节 `"BK7236\0"` 到偏移 0x100。原 zephyr 二进制在 0x107 处有向量表数据 `0x02`，未被覆盖。修补后 8 字节为 `42 4b 37 32 33 36 00 02`。bootloader 读 `magic_ver` 时，version = 0x02 ≠ 预期值 0x00，校验失败。
+
+**Bug 2: SP 与 bootloader 冲突**
+
+原 SP = 0x28001DD8（SRAM0 开头 7KB 处）。bootloader 代码运行到 0x28030000+。app 的初始 SP 设在 bootloader 的内存范围内，可能导致执行异常。正确值应接近 640KB SRAM 顶部 (0x2809FFFC)。
+
+### 13.4 修复
+
+```bash
+python3 tools/bk_image_patch.py zephyr_app.bin zephyr_bk7258_patched.bin
+```
+
+效果:
+- SP: 0x28001DD8 → 0x2809FFFC
+- Magic: 424b373233360002 → 424b373233360000
+
+### 13.5 如果还不行，下一步做什么
+
+若修复后 bootloader 仍不跳转，说明还需要补充 YA header 的更多字段：
+
+1. **反汇编 t5ai_bootloader 的 PATCH_HEADER 解析函数**
+   - 函数在 0x02004268（从 Reset_Handler BL 过去）
+   - 需要确认它读的字段顺序和偏移
+
+2. **从 switch_demo_UA.bin 中提取完整的 YA header 结构**
+   - 0x140-0x1FF 可能有 app_start_addr 和 CRC32 字段
+   - 需要解析 bl2 前的完整数据结构
+
+3. **在 Zephyr 的 soc.c Reset_Handler 加串口输出**
+   - 在跳转前输出 "B" 确认 bootloader 执行到跳转点
+   - 输出 Header 各字段的值辅助调试
+
+4. **尝试纯汇编 Reset_Handler（方向 D）**
+   - 绕过 bootloader 直接模拟 vector table
+   - 确认硬件本身没问题
+
 ---
 
 *文档日期：2026-06-29*
-*调查耗时：约 4 小时*
-*结论：T5AI SWD 永久锁死，转向串口 + 静态分析调试*
+*调查耗时：约 6 小时（不含之前的 SWD 锁分析）*
+*结论：boot ROM 跳转失败根因已定位（SP + magic），修复工具已实现。如仍不跳转，需要进一步解析 PATCH_HEADER 的 CRC 和 app_start_addr 字段。*

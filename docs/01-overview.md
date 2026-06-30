@@ -81,3 +81,7 @@ zephyr/
 6. [外设驱动](06-peripheral-drivers.md) - 驱动开发
 7. [测试验证](07-testing.md) - 测试方案
 8. [上游贡献](08-upstreaming.md) - 提交流程
+9. [下一步 SoC 工作](09-next-steps-soc.md) - 后续移植任务
+10. [T5AI 安全调试记录](10-t5ai-secure-debug-log.md) - SWD/BootROM/烧录排查
+11. [BootROM 逆向分析](11-bootrom-analysis.md) - BootROM 与 Tuya bootloader 分析
+12. [自制 Bootloader 实战](12-custom-bootloader.md) - 替换 Tuya bootloader 的最小验证
