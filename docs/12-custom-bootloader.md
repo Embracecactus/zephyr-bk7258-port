@@ -535,36 +535,451 @@ BootROM -> custom bootloader -> Zephyr/app @ 0x02010000
 
 ---
 
-## 12. 下一步：跳转 app
+## 12. 下一阶段实践：让自制 bootloader 跳转 app
 
-下一阶段最小跳转流程：
+> 本节是给新手看的实践说明。目标不是一次写完“完美 bootloader”，而是每一步都能用串口和 J-Link 验证。
 
-```text
-print "BL"
-check app magic @ 0x02010100 == "BK7236\0\0"
-read app MSP   @ 0x02010000
-read app reset @ 0x02010004
-validate MSP in 0x28000000..0x280A0000
-validate reset Thumb bit
-SCB->VTOR = 0x02010000
-MSP = app MSP
-branch app reset
-```
+### 12.1 目标
 
-关键寄存器：
+当前已经完成：
 
 ```text
-SCB->VTOR = 0xE000ED08
+BootROM -> custom bootloader -> UART1 打印
 ```
 
-推荐阶段性打印：
+下一步要完成：
+
+```text
+BootROM -> custom bootloader -> app/probe @ 0x02010000
+```
+
+最小成功现象：
+
+```text
+bootloader 先打印 BL
+随后 app/probe 打印 U1
+```
+
+也就是：先看到 bootloader 活着，再看到它成功跳到了 app。
+
+---
+
+### 12.2 先理解 4 个概念
+
+#### 1. app base
+
+app 的逻辑运行地址是：
+
+```text
+0x02010000
+```
+
+CPU 看到的是 decoded logical XIP 地址，不是 physical flash 文件偏移。
+
+#### 2. MSP
+
+MSP 是 Main Stack Pointer，主栈指针。
+
+app vector table 第一个 word 就是 app 想使用的栈顶：
+
+```text
+*(uint32_t *)0x02010000 = app MSP
+```
+
+它必须落在 SRAM 范围内：
+
+```text
+0x28000000..0x280A0000
+```
+
+#### 3. Reset_Handler
+
+app vector table 第二个 word 是 app 的入口函数：
+
+```text
+*(uint32_t *)0x02010004 = app reset
+```
+
+ARM Cortex-M/STAR-MC1 跑 Thumb 指令，所以函数地址最低位必须是 1：
+
+```text
+reset & 1 == 1
+```
+
+例如：
+
+```text
+0x02010201  合法，真实地址是 0x02010200，bit0 表示 Thumb
+0x02010200  不合法，bit0 没置位
+```
+
+#### 4. VTOR
+
+VTOR 是 Vector Table Offset Register。
+
+地址：
+
+```text
+0xE000ED08
+```
+
+跳到 app 前要把 VTOR 改成 app 的 vector table：
+
+```text
+VTOR = 0x02010000
+```
+
+否则 app 里如果发生中断/异常，CPU 还会回头用 bootloader 的 vector table。
+
+---
+
+### 12.3 跳转前先做只读检查
+
+不要一上来就跳。第一版先只检查 app header，并打印结果。
+
+要检查的地址：
+
+```text
+0x02010000  app MSP
+0x02010004  app Reset_Handler
+0x02010100  app magic
+```
+
+app magic 应该是：
+
+```text
+BK7236\0\0
+```
+
+十六进制：
+
+```text
+42 4B 37 32 33 36 00 00
+```
+
+J-Link 手工检查命令：
+
+```text
+mem32 0x02010000,2
+mem8  0x02010100,8
+```
+
+期望类似：
+
+```text
+02010000 = 2809F700 02010201
+02010100 = 42 4B 37 32 33 36 00 00
+```
+
+判断：
+
+| 项 | 正确条件 |
+|---|---|
+| MSP | `0x28000000 <= MSP <= 0x280A0000` |
+| Reset | bit0 必须为 1 |
+| Magic | 必须是 `BK7236\0\0` |
+
+---
+
+### 12.4 推荐阶段性串口标记
+
+bootloader 里建议按阶段打印：
 
 ```text
 BL    bootloader started
 APP?  checking app header
-JMP   jumping app
+OK    app header valid
 BAD   app header invalid
+JMP   jumping app
 ```
+
+这样串口看到什么，就知道执行到哪一步：
+
+| 串口输出 | 含义 |
+|---|---|
+| 只有 `BL` | bootloader 活着，但还没检查 app |
+| `APP?` 后停住 | 可能读 app header 出错 |
+| `BAD` | app header 不符合条件 |
+| `JMP` 后无输出 | 已尝试跳 app，但 app 没跑起来 |
+| `JMP` 后出现 `U1` | 跳 app 成功 |
+
+---
+
+### 12.5 文档版伪代码
+
+先用伪代码理解，不要急着写汇编：
+
+```c
+#define APP_BASE   0x02010000
+#define APP_MAGIC  0x02010100
+#define SCB_VTOR   0xE000ED08
+
+print("BL\r\n");
+print("APP?\r\n");
+
+uint32_t app_msp   = *(uint32_t *)(APP_BASE + 0x0);
+uint32_t app_reset = *(uint32_t *)(APP_BASE + 0x4);
+uint8_t *magic     = (uint8_t *)APP_MAGIC;
+
+if (app_msp < 0x28000000 || app_msp > 0x280A0000) {
+    print("BAD\r\n");
+    while (1) {}
+}
+
+if ((app_reset & 1) == 0) {
+    print("BAD\r\n");
+    while (1) {}
+}
+
+if (magic != "BK7236\0\0") {
+    print("BAD\r\n");
+    while (1) {}
+}
+
+print("OK\r\n");
+print("JMP\r\n");
+
+*(uint32_t *)SCB_VTOR = APP_BASE;
+set_MSP(app_msp);
+branch_to(app_reset);
+```
+
+---
+
+### 12.6 汇编里每一步对应什么
+
+下面是“文档用”的汇编骨架，用来指导你手工改 `bk7236_min_bl.S`。实际实践时建议一小段一小段加，每加一段就烧录验证。
+
+#### 读取 app MSP / Reset
+
+```asm
+ldr  r5, =0x02010000
+ldr  r6, [r5]        /* r6 = app MSP */
+ldr  r7, [r5, #4]    /* r7 = app Reset_Handler */
+```
+
+解释：
+
+- `r5` 放 app base
+- `[r5]` 读取 `0x02010000`
+- `[r5, #4]` 读取 `0x02010004`
+
+#### 检查 Reset bit0
+
+```asm
+movs r0, #1
+ands r0, r7
+beq  bad_app
+```
+
+解释：
+
+- `ands` 会检查 `r7 & 1`
+- 如果结果是 0，说明不是 Thumb 地址，跳到 `bad_app`
+
+#### 设置 VTOR
+
+```asm
+ldr  r0, =0xE000ED08
+ldr  r1, =0x02010000
+str  r1, [r0]
+```
+
+解释：
+
+- `0xE000ED08` 是 CPU 内部寄存器 VTOR
+- 写入 app base 后，异常向量切到 app
+
+#### 设置 MSP
+
+```asm
+msr  msp, r6
+```
+
+解释：
+
+- 把 app 要求的栈顶写进 MSP
+- 这一步之后 bootloader 自己原来的栈就不再使用
+
+#### 跳转 app
+
+```asm
+bx   r7
+```
+
+解释：
+
+- `bx` 跳到 `r7` 指向的函数
+- `r7` bit0 必须是 1，表示 Thumb state
+
+---
+
+### 12.7 强烈建议的实践顺序
+
+#### 实践 A：只检查，不跳转
+
+目标：确认 bootloader 能读到 app header。
+
+行为：
+
+```text
+BL
+APP?
+OK
+```
+
+如果 app 不合法：
+
+```text
+BL
+APP?
+BAD
+```
+
+这一步不要写 VTOR/MSP/BX。
+
+#### 实践 B：检查通过后死循环
+
+目标：用 J-Link 看寄存器里的 app MSP/reset。
+
+建议把读出来的值留在寄存器里：
+
+```text
+r6 = app MSP
+r7 = app reset
+```
+
+然后 halt：
+
+```text
+regs
+```
+
+确认：
+
+```text
+R6 = 2809F700 或类似 SRAM 地址
+R7 = 02010xxx 且最低位为 1
+```
+
+#### 实践 C：真正跳转
+
+只有 A/B 都确认后，再加：
+
+```asm
+str  r1, [VTOR]
+msr  msp, r6
+bx   r7
+```
+
+预期：
+
+```text
+BL
+APP?
+OK
+JMP
+U1
+U1
+...
+```
+
+---
+
+### 12.8 组合镜像提醒
+
+bootloader 和 app 的 physical 位置不同：
+
+```text
+physical 0x00000  custom bootloader, size 0x11000
+physical 0x11000  app/probe, CRC-expanded
+```
+
+CPU 看到的 logical 地址：
+
+```text
+0x02000000  custom bootloader
+0x02010000  app/probe
+```
+
+所以实践时要确保烧录进去的镜像同时包含：
+
+1. 自制 bootloader 区域
+2. app/probe 区域
+
+如果只烧 `bk7236_min_bl_crc.bin`，它只包含 bootloader，没有 app。
+
+---
+
+### 12.9 失败时如何判断
+
+#### 情况 1：只有 bootloader 打印，没有 app 打印
+
+可能原因：
+
+- 没有真正跳转
+- app header 检查失败
+- app 没烧在 physical `0x11000`
+- app 不是按 32+2 CRC 格式打包
+
+检查：
+
+```text
+mem32 0x02010000,2
+mem8  0x02010100,8
+```
+
+#### 情况 2：打印 `JMP` 后死机
+
+可能原因：
+
+- VTOR 没设
+- MSP 不对
+- Reset_Handler 地址不对
+- app 依赖 Tuya bootloader 初始化的状态
+
+检查：
+
+```text
+halt
+regs
+```
+
+重点看：
+
+```text
+PC 是否进入 0x02010000 之后
+MSP 是否变成 app MSP
+IPSR 是否进入 HardFault/NMI
+```
+
+#### 情况 3：J-Link halt 后在 default_handler/nmi_handler
+
+说明发生异常。先不要继续加功能，回退到上一阶段，把异常源找出来。
+
+---
+
+### 12.10 本阶段完成标准
+
+本阶段完成的唯一标准：
+
+```text
+BootROM -> custom bootloader -> app/probe
+```
+
+串口看到：
+
+```text
+BL
+APP?
+OK
+JMP
+U1
+U1
+...
+```
+
+达到这个标准后，再进入真正 Zephyr bring-up。
 
 ---
 
