@@ -840,19 +840,344 @@ VTOR    = 0x02010000
 
 ---
 
-### H.11 阶段 9.2：后续历史阶段占位
+### H.11 阶段 9.2：`z_prep_c / C runtime / z_cstart / tick 来源`
 
-后续每完成一个阶段，都应该继续补到这里。
+#### 当时要解决的问题
+
+阶段 9.1 已经证明 `soc_reset_hook()` 打印 `R/P` 后 return，Zephyr 可以继续进入 `hello_world ALIVE` 和 `tick`。
+
+本阶段要避免误判：
+
+```text
+看到 tick 不等于 system timer 已正式验证；
+看到串口输出不等于 Zephyr UART console driver 已正式适配。
+```
+
+本阶段学习链路：
+
+```text
+reset.S
+  -> z_prep_c
+      -> soc_prep_hook
+      -> relocate_vector_table
+      -> arch_bss_zero
+      -> arch_data_copy
+      -> z_arm_interrupt_init / z_soc_irq_init
+      -> z_cstart
+          -> kernel init
+          -> main thread
+              -> main()
+```
+
+本阶段文档：
+
+```text
+docs/14-z-prep-c-c-runtime-tick.md
+```
+
+#### 本阶段适合使用的提示词
+
+```text
+请继续 TuyaOpen BK7258/T5AI Zephyr 适配学习和文档化工作。
+
+我是 Zephyr / Cortex-M / BootROM / 汇编 / CPU 寄存器小白，请不要跳步骤。
+
+当前已验证：
+- 串口看到 BL / APP? / OK / JMP / RP / hello_world ALIVE / tick。
+- J-Link halt 时 PC 在 main 内。
+- CONTROL=0x02，IPSR=000，PRIMASK=00，BASEPRI=00，VTOR=0x02010000。
+
+本次目标：
+学习并文档化 z_prep_c / C runtime / z_cstart / tick 来源。
+
+请读取：
+1. docs/13-zephyr-learning-prompts.md
+2. docs/12-custom-bootloader.md
+3. docs/11-bootrom-analysis.md
+4. Zephyr arch/arm/core/cortex_m/reset.S
+5. Zephyr arch/arm/core/cortex_m/prep_c.c
+6. Zephyr kernel/init.c
+7. Zephyr arch/common/init.c
+8. Zephyr arch/common/xip.c
+9. Zephyr samples/hello_world/src/main.c
+10. Zephyr samples/hello_world/build/zephyr/zephyr.map
+11. Zephyr samples/hello_world/build/zephyr/.config
+
+请解释：
+1. z_prep_c 是什么，为什么 reset.S 最后跳到它。
+2. soc_prep_hook 当前是否启用。
+3. relocate_vector_table 为什么让 VTOR 仍是 0x02010000。
+4. arch_bss_zero 为什么要清 BSS。
+5. arch_data_copy 为什么要复制 data 段。
+6. 当前走 z_arm_interrupt_init 还是 z_soc_irq_init。
+7. z_cstart 如何进入 kernel/main thread/main。
+8. hello_world ALIVE 和 tick 的真实打印路径。
+9. tick 是 system timer/k_sleep 还是 busy loop。
+10. UART 输出是正式 driver 还是临时 helper。
+11. 下一阶段如何最小验证 k_sleep、UART driver、interrupt、Kconfig/devicetree。
+
+要求：
+- 每个专业词按小白五问解释。
+- 先用 map/config/source 解释现象。
+- 给串口、J-Link、map/source 验证方法。
+- 最后写入 docs，不改实践代码。
+```
+
+#### 本阶段成功标准
+
+```text
+能清楚解释：
+1. Zephyr 已经走过 z_prep_c -> z_cstart -> main。
+2. 当前 tick 是 main.c busy loop 打印，不是 k_sleep/system timer 证明。
+3. 当前 UART 是临时寄存器 helper，不是 Zephyr console/UART driver。
+4. 当前中断初始化走 z_arm_interrupt_init，不是 z_soc_irq_init。
+5. 下一步最小实践应先只验证 k_sleep。
+```
+
+#### 本阶段失败排查重点
+
+| 现象 | 优先判断 |
+|---|---|
+| `RP` 后无 `hello_world` | 查 `z_prep_c` / BSS / data / `z_cstart` |
+| `hello_world` 有但 `tick` 不持续 | 查 main busy loop / UART FIFO / fault |
+| 改成 `k_sleep()` 后不再打印 | 查 SysTick、VTOR、中断 mask、scheduler |
+| `printk()` 无输出但 helper 有输出 | 查 Zephyr UART driver / console / DTS / chosen |
+
+---
+
+### H.12 阶段 9.3：`k_sleep / SysTick / scheduler / idle` 最小验证
+
+#### 当时要解决的问题
+
+阶段 9.2 发现 `tick` 仍是 busy loop，不证明 Zephyr system timer。
+
+本阶段只把 busy loop 延时替换为：
+
+```c
+k_sleep(K_MSEC(1000));
+```
+
+实测结论：
+
+```text
+串口 tick 持续多轮打印；
+PC 可 halt 在 arch_cpu_idle()；
+SysTick CTRL = 0x00000007；
+VTOR = 0x02010000。
+```
+
+这说明：
+
+```text
+main thread -> k_sleep -> SysTick -> scheduler -> idle/wakeup
+```
+
+基础链路通过。
+
+本阶段文档：
+
+```text
+docs/14-z-prep-c-c-runtime-tick.md
+```
+
+#### 本阶段成功标准
+
+```text
+1. tick 持续每秒左右打印多轮。
+2. SysTick CTRL bit0/1/2 均为 1。
+3. VTOR 仍为 0x02010000。
+4. halt 在 arch_cpu_idle() 时 PRIMASK=01 可视为正常 idle 现场。
+```
+
+#### 本阶段失败排查重点
+
+| 现象 | 优先判断 |
+|---|---|
+| 只打印一次 tick | SysTick / scheduler 未唤醒 main thread |
+| SysTick CTRL 不是 0x7 | system timer 未正确启动 |
+| VTOR 不对 | exception 入口可能跳错 |
+| PRIMASK=01 且 PC 不在 idle | 可能普通中断被错误屏蔽 |
+
+---
+
+### H.13 阶段 9.4：UART driver / Zephyr console 最小化学习
+
+#### 当时要解决的问题
+
+当前 UART 输出仍来自 `main.c` 临时 helper，直接写：
+
+```text
+UART1 FIFO port = 0x4583001C
+```
+
+而不是 Zephyr 标准链路：
+
+```text
+printk -> uart_console.c -> uart_poll_out -> UART driver -> BK7258 UART1 FIFO
+```
+
+本阶段先学习，不直接改实践代码。
+
+本阶段文档：
+
+```text
+docs/15-uart-console-driver.md
+```
+
+#### 本阶段适合使用的提示词
+
+```text
+请继续 TuyaOpen BK7258/T5AI Zephyr 适配学习。
+
+当前已验证：
+- Zephyr 已进入 main。
+- k_sleep / SysTick / scheduler / idle 基础链路通过。
+- UART 输出仍是 main.c 直接写 UART1 FIFO 的临时 helper。
+
+本次目标：
+学习 Zephyr UART console 最小 bring-up，不急着改代码。
+
+请读取：
+1. docs/14-z-prep-c-c-runtime-tick.md
+2. docs/15-uart-console-driver.md
+3. zephyr/samples/hello_world/src/main.c
+4. zephyr/boards/beken/bk7258_evb/bk7258_evb.dts
+5. zephyr/samples/hello_world/build/zephyr/.config
+6. zephyr/drivers/console/uart_console.c
+7. zephyr/include/zephyr/drivers/uart.h
+8. 一个简单 Zephyr UART driver 参考，例如 drivers/serial/uart_apbuart.c
+
+请解释：
+1. printk 到 UART 输出的完整链路。
+2. Zephyr console 是什么。
+3. UART driver 最小需要实现哪些 API。
+4. devicetree chosen zephyr,console 的作用。
+5. 为什么第一版只做 polling TX，不做 RX/IRQ/DMA/shell。
+6. Kconfig / CMake / DTS / binding 分别要承担什么。
+7. 如何保留 helper 做 A/B 对照。
+8. 成功和失败分别怎么看。
+
+要求：
+- 每个专业词按小白五问解释。
+- 先不要改代码。
+- 最后给最小实践方案，并写入 docs。
+```
+
+#### 本阶段成功标准
+
+```text
+能清楚说明下一步最小实践：
+1. 添加 beken,bk7258-uart binding。
+2. 在 DTS 中添加 uart1 节点和 zephyr,console chosen。
+3. 添加 CONFIG_UART_BK7258 并 select SERIAL_HAS_DRIVER。
+4. 添加 polling-only uart_bk7258.c。
+5. main.c 保留 helper，同时用 printk 做 A/B 对照。
+```
+
+#### 本阶段失败排查重点
+
+| 现象 | 优先判断 |
+|---|---|
+| helper 有输出，printk 无输出 | console/driver/DTS 链路问题 |
+| map 无 uart_bk7258 | CMake/Kconfig 未接入 |
+| CONFIG_UART_BK7258 不出现 | binding compatible 未匹配 |
+| 卡在 poll_out | FIFO status / TX full 判断问题 |
+
+---
+
+### H.14 阶段 9.5：UART polling console 实践验证
+
+#### 当时要解决的问题
+
+阶段 9.4 已经学习清楚 UART console 最小链路，但 UART 输出仍然来自 `main.c` 临时 helper。
+
+本阶段实践目标是打通：
+
+```text
+printk()
+  -> uart_console.c
+      -> uart_poll_out()
+          -> uart_bk7258_poll_out()
+              -> UART1 FIFO 0x4583001C
+```
+
+同时保留 helper 做 A/B 对照。
+
+#### 本阶段实测结果
+
+烧录后串口实测：
+
+```text
+RP*** Booting Zephyr OS build v4.3.0-2555-gc3229f04b57d ***
+HELPER
+PRINTK
+tick
+tick
+tick
+```
+
+这说明：
+
+```text
+BootROM -> custom bootloader -> Zephyr reset.S -> z_cstart -> uart_console_init -> main -> printk/tick
+```
+
+已经成立。
+
+#### 本阶段关键改动
+
+```text
+1. 添加 dts/bindings/serial/beken,bk7258-uart.yaml
+2. 在 bk7258_evb.dts 添加 uart1: serial@45830000
+3. 在 chosen 中添加 zephyr,console = &uart1
+4. 添加 drivers/serial/Kconfig.beken，并在 drivers/serial/Kconfig rsource
+5. 在 defconfig 启用 CONFIG_SERIAL / CONFIG_CONSOLE / CONFIG_UART_CONSOLE
+6. 在 CMakeLists.txt 接入 uart_bk7258.c
+7. 添加 polling-only uart_bk7258.c
+8. main.c 保留 HELPER，再用 printk 输出 PRINTK/tick
+```
+
+#### 本阶段成功标准
+
+```text
+1. 构建通过。
+2. 串口看到 Zephyr boot banner。
+3. 串口看到 HELPER。
+4. 串口看到 PRINTK。
+5. tick 通过 printk 持续输出。
+6. 不需要 RX / IRQ / DMA / shell。
+```
+
+#### 本阶段失败排查重点
+
+| 现象 | 优先判断 |
+|---|---|
+| binding 报 missing description | YAML 顶层缺少 description |
+| SERIAL_HAS_DRIVER warning | CONFIG_SERIAL 没开，或 driver Kconfig 放错层级 |
+| `__device_dts_ord_x` undefined | DTS chosen 找到设备，但 driver 没有 DEVICE_DT_INST_DEFINE |
+| `sys_read32/sys_write32` undefined | MMIO 访问头文件没包含到实际 inline 实现 |
+| HELPER 有但 PRINTK 无 | console/driver/hook 链路问题 |
+| PRINTK 有但 tick 不持续 | k_sleep/SysTick/scheduler 需复查 |
+
+本阶段文档：
+
+```text
+docs/15-uart-console-driver.md
+```
+
+---
+
+### H.15 后续历史阶段占位
 
 建议后续阶段如下：
 
 ```text
-阶段 9.2  z_prep_c / C runtime / bss / data 学习
-阶段 9.3  main() 最小打印路径整理
-阶段 9.4  Zephyr console / UART driver bring-up
-阶段 9.5  system timer / tick / interrupt bring-up
-阶段 9.6  Kconfig / devicetree 正式化
-阶段 9.7  去掉实验性 hack，准备 upstream
+阶段 9.6  文件级/J-Link 复核 UART console 产物
+阶段 9.7  移除 main.c helper，验证纯 printk hello_world
+阶段 9.8  RX polling / UART IRQ 前置学习
+阶段 9.9  UART IRQ / console input / shell
+阶段 9.10 Kconfig / devicetree / pinctrl / clock_control 正式化
+阶段 9.11 去掉实验性 hack，准备 upstream
 ```
 
 每完成一个阶段，都追加：
