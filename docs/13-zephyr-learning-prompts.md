@@ -1452,7 +1452,89 @@ docs/13-zephyr-learning-prompts.md
 
 ---
 
-### H.18 后续历史阶段占位
+### H.18 清理上下文后直接复制的阶段 9.8 提示词
+
+#### 使用场景
+
+执行 `/clear` 后，如果要直接进入阶段 9.8，可以复制下面完整提示词。它已经包含必要上下文和阶段目标，但不包含下载/烧录工具、完整编译命令、map grep 命令。
+
+#### 可直接复制提示词
+
+```text
+请继续 TuyaOpen BK7258/T5AI Zephyr 适配学习和文档化工作。
+
+我是 Zephyr driver / UART / IRQ / 寄存器小白，请不要跳步骤。
+
+本次先恢复上下文并进入阶段 9.8：RX polling / UART IRQ 前置学习。
+先不要改代码。
+
+请先读取：
+1. /home/lijian/.claude/projects/-home-lijian-project-TuyaOpen/memory/MEMORY.md
+2. /home/lijian/project/TuyaOpen/zephyr-bk7258-port/docs/13-zephyr-learning-prompts.md
+3. /home/lijian/project/TuyaOpen/zephyr-bk7258-port/docs/15-uart-console-driver.md
+4. /home/lijian/project/TuyaOpen/zephyr-bk7258-port/docs/14-z-prep-c-c-runtime-tick.md
+5. /home/lijian/project/TuyaOpen/zephyr-bk7258-port/docs/12-custom-bootloader.md
+6. /home/lijian/project/TuyaOpen/zephyr-bk7258-port/docs/11-bootrom-analysis.md
+7. /home/lijian/project/zephyr/mcu-zephyr-project/zephyr/drivers/serial/uart_bk7258.c
+8. /home/lijian/project/zephyr/mcu-zephyr-project/zephyr/include/zephyr/drivers/uart.h
+9. /home/lijian/project/zephyr/mcu-zephyr-project/zephyr/drivers/console/uart_console.c
+10. /home/lijian/project/zephyr/mcu-zephyr-project/zephyr/boards/beken/bk7258_evb/bk7258_evb.dts
+11. /home/lijian/project/zephyr/mcu-zephyr-project/zephyr/samples/hello_world/src/main.c
+
+当前已验证：
+- T5AI 是 BK7258，启动格式 magic 使用 BK7236 兼容字符串。
+- BootROM 可以启动 custom bootloader。
+- custom bootloader logical base = 0x02000000。
+- app logical base = 0x02010000。
+- app-only 烧录 offset = 0x11000。
+- Zephyr 已经从 reset.S -> soc_reset_hook return -> z_prep_c -> z_cstart -> main。
+- k_sleep / SysTick / scheduler / idle 基础链路已验证。
+- UART1 TX polling console 已验证。
+- 阶段 9.7 已验证原生 hello_world：
+  BL
+  APP?
+  OK
+  JMP
+  RP*** Booting Zephyr OS build v4.3.0-2556-gadcd32d8e4c1 ***
+  Hello World! bk7258_evb/bk7258
+- 这说明 main.c 临时 helper 已移除，输出走 Zephyr console -> uart_bk7258_poll_out。
+
+协作要求：
+1. 把我当成小白。
+2. 专业词先用人话解释：
+   - 这个词是什么意思
+   - 为什么现在要看它
+   - 正常应该是什么样
+   - 如果不正常说明什么
+   - 下一步怎么验证
+3. 每一步解释为什么做、怎么验证、失败后怎么看。
+4. 只按我明确允许的最小代码范围改动。
+5. 不做无关格式整理。
+6. 所有阶段提示词都要写入 docs/13-zephyr-learning-prompts.md。
+7. 下载/烧录工具使用、完整编译过程、map 文件 grep 命令不要写进提示词；我可以自己看。
+
+本次目标：
+阶段 9.8，学习 RX polling，并为后续 UART IRQ / console input / shell 做前置准备。
+
+请解释：
+1. RX / TX 分别是什么意思。
+2. polling RX 是什么，和 TX polling 有什么不同。
+3. Zephyr UART API 里 poll_in / poll_out 分别承担什么。
+4. 为什么当前不能直接进入 UART IRQ / shell。
+5. 要实现 BK7258 uart_bk7258_poll_in，必须先确认哪些寄存器事实。
+6. 当前已知 TX 寄存器事实有哪些，RX 还缺什么。
+7. RX polling 最小实践应该只验证什么。
+8. 成功和失败分别说明什么。
+9. 下一阶段允许改什么、不允许改什么。
+10. 最后把阶段 9.8 提示词和学习结果写入 docs/13-zephyr-learning-prompts.md 和 docs/15-uart-console-driver.md。
+
+注意：
+不要在回答里写下载/烧录工具使用命令、完整编译命令、zephyr.map grep / 检索命令。
+```
+
+---
+
+### H.19 后续历史阶段占位
 
 建议后续阶段如下：
 
