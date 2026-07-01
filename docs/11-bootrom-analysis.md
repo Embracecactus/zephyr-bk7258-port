@@ -1,8 +1,32 @@
-# BK7236 BootROM 逆向分析
+# BK7258/T5AI BootROM 与 BK7236 启动格式分析
+
+## 0. 命名澄清
+
+TuyaOpen 文档 `TuyaOpen/src/micropython/doc/TuyaOpen_T5AI编译系统说明.md` 写明：**T5AI 是基于 BK7258 芯片的 AI 开发板**，平台构建路径也使用 `platform/T5AI/t5_os/build/bk7258`。
+
+本文档早期使用 `BK7236 BootROM` 这个说法，是因为参考文件路径、magic 字符串和启动镜像格式都出现了 `BK7236` 标识。结合后续实测，更准确的表述应是：
+
+```text
+硬件/平台：T5AI / BK7258
+启动格式兼容标识：BK7236
+```
+
+当前不能简单说“T5AI 就是 BK7236”。更稳妥的工程判断是：**BK7258/T5AI 的启动链路实测兼容或复用了 BK7236 命名的 boot image 格式**，包括：
+
+```text
+bootloader magic: BK7236\x10\x00
+app magic:        BK7236\0\0
+```
+
+后续 Zephyr 适配命名建议：
+
+- board/SoC 方向优先写 `bk7258` / `t5ai`
+- boot image、magic、打包工具里保留已验证的 `BK7236` 字符串
+- 文档中避免把 `BK7236` 和 `BK7258` 直接等同
 
 ## 概述
 
-本文档记录对 BK7236 安全启动 ROM（bootrom.bin）的 Ghidra 头模式自动分析结果。BootROM 是芯片上电后最先执行的代码，负责初始化硬件、验证并加载主固件。
+本文档记录对 Beken 启动 ROM/启动格式的 Ghidra 头模式自动分析结果。原始参考路径和 magic 使用 `BK7236` 命名，但当前硬件平台按 TuyaOpen 文档应视为 BK7258/T5AI。BootROM 是芯片上电后最先执行的代码，负责初始化硬件、验证并加载主固件。
 
 ## 分析环境
 
