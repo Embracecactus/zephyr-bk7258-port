@@ -62,6 +62,31 @@
 8. 所有适配过程都要沉淀到 docs 里的生产文档。
 ```
 
+### 0.3 后续阶段提示词瘦身规则
+
+从阶段 9.8 起，每一阶段提示词都写入本文档，但提示词本身只保留学习和实践边界，不再写入重复的操作细节。
+
+提示词里不要再包含：
+
+```text
+1. 下载 / 烧录工具的具体使用命令。
+2. Zephyr 编译过程和完整 build 命令。
+3. zephyr.map 的 grep / 搜索命令。
+```
+
+这些内容用户可以自己查看和执行。提示词只需要说明：
+
+```text
+1. 当前阶段在完整链路中的位置。
+2. 当前阶段只验证什么。
+3. 允许改什么、不允许改什么。
+4. 成功现象应该是什么。
+5. 失败时按什么方向判断。
+6. 需要沉淀到哪个 docs 文件。
+```
+
+如果某阶段确实需要工具或构建命令，应写在对应生产文档的“操作说明”里，而不是写进阶段提示词正文。
+
 ---
 
 ## H. 真实历史阶段提示词总览
@@ -1219,13 +1244,13 @@ hello_world main()
 2. 为什么现在可以移除 helper。
 3. 移除 helper 后成功和失败分别说明什么。
 4. 最小代码改动清单。
-5. Docker 内构建要求。
-6. 构建后 .config / zephyr.dts / zephyr.map 验证点。
-7. 烧录前 app patch + CRC-expand 命令。
-8. 串口成功标准。
-9. J-Link 验证点。
-10. 失败排查表。
-11. 最后写入 docs/15-uart-console-driver.md 和 docs/13-zephyr-learning-prompts.md。
+5. 需要复核哪些构建产物类别，不写具体检索命令。
+6. 串口成功标准。
+7. J-Link 验证点。
+8. 失败排查表。
+9. 最后写入 docs/15-uart-console-driver.md 和 docs/13-zephyr-learning-prompts.md。
+
+不要在提示词里写下载/烧录工具使用、完整编译命令、map 文件 grep 命令；这些我会自己看。
 ```
 
 #### 本阶段实测结果
@@ -1271,15 +1296,172 @@ docs/15-uart-console-driver.md
 
 ---
 
-### H.16 后续历史阶段占位
+### H.16 下一阶段上下文清理提示词
+
+#### 使用场景
+
+当上下文太长、准备进入新阶段时，先复制这个提示词，让 AI 只恢复必要背景，不重新展开下载、编译、烧录、map 检索细节。
+
+#### 推荐提示词
+
+```text
+请继续 TuyaOpen BK7258/T5AI Zephyr 适配学习和文档化工作。
+
+我是 Zephyr / Cortex-M / BootROM / 汇编 / CPU 寄存器 / Zephyr driver 小白，请不要跳步骤。
+
+本次先做上下文清理和下一阶段计划，不直接改代码。
+
+请先读取：
+1. /home/lijian/.claude/projects/-home-lijian-project-TuyaOpen/memory/MEMORY.md
+2. /home/lijian/project/TuyaOpen/zephyr-bk7258-port/docs/13-zephyr-learning-prompts.md
+3. /home/lijian/project/TuyaOpen/zephyr-bk7258-port/docs/15-uart-console-driver.md
+4. /home/lijian/project/TuyaOpen/zephyr-bk7258-port/docs/14-z-prep-c-c-runtime-tick.md
+5. /home/lijian/project/TuyaOpen/zephyr-bk7258-port/docs/12-custom-bootloader.md
+6. /home/lijian/project/TuyaOpen/zephyr-bk7258-port/docs/11-bootrom-analysis.md
+7. 当前 Zephyr 的 BK7258 UART driver / DTS / Kconfig 相关文件
+8. 当前 hello_world main.c
+
+当前已验证：
+- T5AI 是 BK7258，启动格式 magic 使用 BK7236 兼容字符串。
+- BootROM 可以启动 custom bootloader。
+- custom bootloader logical base = 0x02000000。
+- app logical base = 0x02010000。
+- app-only 烧录 offset = 0x11000。
+- Zephyr 已经从 reset.S -> soc_reset_hook return -> z_prep_c -> z_cstart -> main。
+- k_sleep / SysTick / scheduler / idle 基础链路已验证。
+- UART1 TX polling console 已验证。
+- 阶段 9.7 已验证原生 hello_world：
+  BL
+  APP?
+  OK
+  JMP
+  RP*** Booting Zephyr OS build v4.3.0-2556-gadcd32d8e4c1 ***
+  Hello World! bk7258_evb/bk7258
+- 这说明 main.c 临时 helper 已移除，输出走 Zephyr console -> uart_bk7258_poll_out。
+
+协作要求：
+1. 把我当成小白。
+2. 专业词先用人话解释。
+3. 每一步解释为什么做、怎么验证、失败后怎么看。
+4. 只按我明确允许的最小代码范围改动。
+5. 不做无关格式整理。
+6. 所有阶段提示词都要写入 docs/13-zephyr-learning-prompts.md。
+7. 下载/烧录工具使用、完整编译过程、map 文件 grep 命令不要写进提示词；我可以自己看。
+
+请输出：
+1. 当前上下文压缩后的关键事实清单。
+2. 下一阶段建议。
+3. 下一阶段只验证什么。
+4. 下一阶段允许改什么、不允许改什么。
+5. 下一阶段成功标准和失败排查方向。
+6. 需要写入 docs/13-zephyr-learning-prompts.md 的提示词草案。
+```
+
+---
+
+### H.17 阶段 9.8：RX polling / UART IRQ 前置学习
+
+#### 当时要解决的问题
+
+阶段 9.7 已经验证 TX 输出链路：
+
+```text
+hello_world printf/stdout
+  -> uart_console.c
+      -> uart_bk7258_poll_out()
+          -> UART1 FIFO
+```
+
+下一步不能直接跳到 shell 或 UART IRQ。要先理解并验证 RX polling：
+
+```text
+PC 串口发送一个字符
+  -> BK7258 UART1 RX
+      -> uart_bk7258_poll_in()
+          -> Zephyr 应用读到这个字符
+```
+
+本阶段先学习和制定最小实践方案，不直接改代码。
+
+#### 本阶段适合使用的提示词
+
+```text
+请继续 TuyaOpen BK7258/T5AI Zephyr 适配学习和文档化工作。
+
+我是 Zephyr driver / UART / IRQ / 寄存器小白，请不要跳步骤。
+
+当前已验证：
+- 阶段 9.7 已通过原生 hello_world。
+- main.c 临时 UART helper 已移除。
+- Zephyr boot banner 和 Hello World 都通过 UART console 输出。
+- 当前 BK7258 UART driver 只验证了 TX polling console。
+- uart_bk7258_poll_out() 已可用。
+- uart_bk7258_poll_in() 目前还没有真实 RX 能力。
+
+本次目标：
+阶段 9.8，学习 RX polling，并为后续 UART IRQ / console input / shell 做前置准备。
+
+本阶段先不要改代码。
+
+请解释：
+1. RX / TX 分别是什么意思。
+2. polling RX 是什么，和 TX polling 有什么不同。
+3. Zephyr UART API 里 poll_in / poll_out 分别承担什么。
+4. 为什么当前不能直接进入 UART IRQ / shell。
+5. 要实现 BK7258 uart_bk7258_poll_in，必须先确认哪些寄存器事实。
+6. 当前已知 TX 寄存器事实有哪些，RX 还缺什么。
+7. RX polling 最小实践应该只验证什么。
+8. 成功和失败分别说明什么。
+9. 下一阶段允许改什么、不允许改什么。
+10. 最后把阶段 9.8 提示词和学习结果写入 docs/13-zephyr-learning-prompts.md 和 docs/15-uart-console-driver.md。
+
+本阶段提示词不要包含：
+- 下载/烧录工具使用命令。
+- 完整编译命令。
+- zephyr.map grep / 检索命令。
+
+这些操作细节我可以自己查看和执行。
+```
+
+#### 本阶段成功标准
+
+```text
+1. 能解释清楚 TX 和 RX 的区别。
+2. 能解释清楚 poll_in 返回 0 和 -1 分别代表什么。
+3. 能列出实现 RX polling 前必须确认的 BK7258 UART RX 寄存器事实。
+4. 能说明为什么 RX polling 应该早于 UART IRQ / shell。
+5. 能给出下一步最小实践边界，但不直接扩大到 IRQ / DMA / shell。
+```
+
+#### 本阶段失败排查重点
+
+| 现象 | 优先判断 |
+|---|---|
+| 直接跳到 shell 方案 | 范围过大，应退回 RX polling |
+| 只知道 TX full bit，不知道 RX ready/empty bit | 还不能实现 poll_in |
+| TX 正常但 RX 不工作 | RX pinmux、RX enable、FIFO 状态位可能不同 |
+| poll_in 一直返回 -1 | RX FIFO 状态位或输入路径未验证 |
+| poll_in 读到乱码 | 波特率、RX pin、数据位或 FIFO 读法需复查 |
+
+本阶段文档：
+
+```text
+docs/15-uart-console-driver.md
+docs/13-zephyr-learning-prompts.md
+```
+
+---
+
+### H.18 后续历史阶段占位
 
 建议后续阶段如下：
 
 ```text
-阶段 9.8  RX polling / UART IRQ 前置学习
-阶段 9.9  UART IRQ / console input / shell
-阶段 9.10 Kconfig / devicetree / pinctrl / clock_control 正式化
-阶段 9.11 去掉实验性 hack，准备 upstream
+阶段 9.8-A  RX polling 最小实践
+阶段 9.9    UART IRQ / console input / shell 前置学习
+阶段 9.9-A  UART IRQ 最小实践
+阶段 9.10   Kconfig / devicetree / pinctrl / clock_control 正式化
+阶段 9.11   去掉实验性 hack，准备 upstream
 ```
 
 每完成一个阶段，都追加：
