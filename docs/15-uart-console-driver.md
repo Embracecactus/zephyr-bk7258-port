@@ -1579,3 +1579,209 @@ k_sleep tick 仍持续输出。
 ```
 
 仍可后续继续做纯格式整理，例如统一注释星号缩进、函数体缩进和宏续行缩进，但这些不是功能问题。
+
+---
+
+## 11. 阶段 9.7：移除 main.c helper，验证纯 printk hello_world
+
+### 11.1 本阶段目标
+
+阶段 9.5 已经证明 `printk -> uart_console -> uart_bk7258_poll_out` 可以输出，但当时 `main.c` 仍保留：
+
+```text
+bk_uart1_puts("HELPER\n")
+```
+
+这个 helper 会直接写 UART1 FIFO，属于 bring-up 期 A/B 对照路径。
+
+阶段 9.7 的目标是移除这个临时路径，只保留 Zephyr 原生 hello_world 输出，验证串口输出不再依赖 `main.c` 直接写寄存器。
+
+### 11.2 最小改动范围
+
+本阶段只允许改：
+
+```text
+samples/hello_world/src/main.c
+```
+
+目标形态是回到 Zephyr 原生 hello_world：
+
+```c
+#include <stdio.h>
+
+int main(void)
+{
+    printf("Hello World! %s\n", CONFIG_BOARD_TARGET);
+
+    return 0;
+}
+```
+
+本阶段明确不改：
+
+```text
+不改 UART driver
+不改 DTS
+不改 Kconfig
+不改 CMake
+不改 soc_reset_hook
+不改 bootloader
+不改镜像 patch / CRC-expanded 格式
+不做 RX / IRQ / DMA / shell / pinctrl / clock_control
+```
+
+### 11.3 串口实测结果
+
+烧录后串口输出：
+
+```text
+BL
+APP?
+OK
+JMP
+RP*** Booting Zephyr OS build v4.3.0-2556-gadcd32d8e4c1 ***
+Hello World! bk7258_evb/bk7258
+```
+
+### 11.4 如何解读这次输出
+
+| 输出 | 来源 | 说明 |
+|---|---|---|
+| `BL` | custom bootloader | BootROM 已启动 custom bootloader |
+| `APP?` | custom bootloader | bootloader 正在检查 app header |
+| `OK` | custom bootloader | app MSP / Reset / magic 检查通过 |
+| `JMP` | custom bootloader | bootloader 设置 VTOR/MSP 并跳转 app |
+| `R` / `P` | `soc_reset_hook()` | 已进入 Zephyr reset.S，并且 hook 已 return |
+| Zephyr boot banner | Zephyr boot banner / console | `printk` hook 已通过 UART console 输出 |
+| `Hello World! bk7258_evb/bk7258` | 原生 hello_world | `printf/stdout -> uart_console -> uart_bk7258_poll_out` 链路成立 |
+
+最关键的是：
+
+```text
+没有 HELPER
+```
+
+这说明 `main.c` 临时 helper 已经不再参与输出。当前 hello_world 串口输出依赖的是 Zephyr console 路径。
+
+### 11.5 本阶段证明了什么
+
+本阶段通过后，当前链路从阶段 9.5 的 A/B 对照：
+
+```text
+HELPER: main.c -> bk_uart1_puts -> 直接写 UART1 FIFO
+PRINTK: main.c -> printk -> uart_console -> uart_bk7258_poll_out
+```
+
+推进到阶段 9.7 的纯 Zephyr 输出：
+
+```text
+hello_world main()
+  -> printf("Hello World! ...")
+      -> stdout console hook
+          -> drivers/console/uart_console.c
+              -> uart_poll_out(uart_console_dev, c)
+                  -> drivers/serial/uart_bk7258.c
+                      -> uart_bk7258_poll_out()
+                          -> UART1 FIFO 0x4583001C
+```
+
+这说明：
+
+```text
+1. BK7258 UART polling driver 已能承载 Zephyr 原生 hello_world 输出。
+2. `chosen zephyr,console = &uart1` 生效。
+3. `uart_console_init()` 能拿到 ready 的 UART device。
+4. `printf/stdout` 和 boot banner 都能通过 UART console 输出。
+5. `main.c` 不再需要直接写 BK7258 UART 寄存器。
+```
+
+### 11.6 构建产物复核重点
+
+本阶段构建后应继续确认：
+
+`.config`：
+
+```text
+CONFIG_DT_HAS_BEKEN_BK7258_UART_ENABLED=y
+CONFIG_SERIAL=y
+CONFIG_CONSOLE=y
+CONFIG_UART_CONSOLE=y
+CONFIG_SERIAL_HAS_DRIVER=y
+CONFIG_UART_BK7258=y
+CONFIG_PRINTK=y
+```
+
+`zephyr.dts`：
+
+```dts
+chosen {
+    zephyr,console = &uart1;
+};
+
+uart1: serial@45830000 {
+    compatible = "beken,bk7258-uart";
+    reg = <0x45830000 0x100>;
+    current-speed = <115200>;
+    status = "okay";
+};
+```
+
+`zephyr.map`：
+
+```text
+uart_console_init
+console_out
+uart_bk7258_poll_out
+uart_bk7258_poll_in
+uart_bk7258_err_check
+uart_bk7258_init
+__device_dts_ord_6
+uart_bk7258_driver_api
+```
+
+并重点确认旧 helper 符号消失：
+
+```text
+bk_uart1_putc  不应再出现
+bk_uart1_puts  不应再出现
+HELPER         不应再出现
+```
+
+### 11.7 本阶段失败排查表
+
+| 现象 | 优先判断 | 下一步 |
+|---|---|---|
+| 仍看到 `HELPER` | 烧的不是新 app，或 helper 没删干净 | 查 `main.c`、`zephyr.map`、烧录文件时间 |
+| 有 `RP`，无 boot banner | console hook / UART device 初始化问题 | 查 `.config`、`zephyr.dts`、`uart_console_init` |
+| 有 boot banner，无 hello_world | app main 未执行或 sample 内容异常 | J-Link halt 看 PC 和 `main` 符号 |
+| 卡在 `uart_bk7258_poll_out` | TX FIFO full 判断或 UART clock 状态问题 | 看 `0x45830018` bit16 和 `0x44010030` bit10 |
+| `BL/APP?/BAD` | app header 或 CRC-expanded 烧录问题 | 查 `0x02010000` vector 和 `0x02010100` magic |
+
+### 11.8 本阶段结论
+
+阶段 9.7 已通过：
+
+```text
+BootROM
+  -> custom bootloader
+      -> Zephyr reset.S
+          -> soc_reset_hook R/P return
+              -> z_cstart
+                  -> uart_console_init
+                      -> hello_world printf/stdout
+                          -> uart_bk7258_poll_out
+```
+
+当前 BK7258/T5AI 已经可以运行 Zephyr 原生 hello_world，并通过 UART1 console 打印：
+
+```text
+Hello World! bk7258_evb/bk7258
+```
+
+下一阶段可以进入：
+
+```text
+阶段 9.8：RX polling / UART IRQ 前置学习
+```
+
+但在进入 RX/IRQ 前，建议先复核 `main.c` helper 已彻底消失，并保留本阶段成功串口日志。

@@ -1167,13 +1167,115 @@ docs/15-uart-console-driver.md
 
 ---
 
-### H.15 后续历史阶段占位
+### H.15 阶段 9.7：移除 main.c helper，验证纯 printk hello_world
+
+#### 当时要解决的问题
+
+阶段 9.5 已经打通 UART polling console，但 `main.c` 仍保留 `bk_uart1_puts("HELPER\n")` 做 A/B 对照。
+
+阶段 9.7 要解决的问题是：
+
+```text
+删除 main.c 直接写 UART1 FIFO 的临时 helper，验证 Zephyr 原生 hello_world 是否仍能通过 UART console 输出。
+```
+
+本阶段只验证一件事：
+
+```text
+hello_world main()
+  -> printf / printk
+      -> uart_console.c
+          -> uart_bk7258_poll_out()
+              -> UART1 FIFO
+```
+
+#### 本阶段适合使用的提示词
+
+```text
+请继续 TuyaOpen BK7258/T5AI Zephyr 适配学习和文档化工作。
+
+当前已验证：
+- 阶段 9.5 已经通过 UART polling console。
+- 串口已看到 RP、Zephyr boot banner、HELPER、PRINTK、tick。
+- PRINTK/tick 已经走 Zephyr console -> uart_bk7258_poll_out。
+
+本次目标：
+阶段 9.7，移除 main.c 临时 helper，验证纯 Zephyr hello_world。
+
+本阶段只允许：
+1. 删除或停用 main.c 里的 bk_uart1_putc / bk_uart1_puts helper。
+2. main.c 回到原生 hello_world 或只保留 printk/printf 输出。
+3. 不改 UART driver。
+4. 不改 DTS。
+5. 不改 Kconfig。
+6. 不改 CMake。
+7. 不改 soc_reset_hook。
+8. 不改 bootloader。
+9. 不改镜像 patch / CRC-expanded 格式。
+10. 不做 RX / IRQ / DMA / shell / pinctrl / clock_control。
+
+请输出：
+1. 阶段 9.7 在完整启动链路中的位置。
+2. 为什么现在可以移除 helper。
+3. 移除 helper 后成功和失败分别说明什么。
+4. 最小代码改动清单。
+5. Docker 内构建要求。
+6. 构建后 .config / zephyr.dts / zephyr.map 验证点。
+7. 烧录前 app patch + CRC-expand 命令。
+8. 串口成功标准。
+9. J-Link 验证点。
+10. 失败排查表。
+11. 最后写入 docs/15-uart-console-driver.md 和 docs/13-zephyr-learning-prompts.md。
+```
+
+#### 本阶段实测结果
+
+烧录后串口实测：
+
+```text
+BL
+APP?
+OK
+JMP
+RP*** Booting Zephyr OS build v4.3.0-2556-gadcd32d8e4c1 ***
+Hello World! bk7258_evb/bk7258
+```
+
+#### 本阶段成功标准
+
+```text
+1. 串口看到 BL / APP? / OK / JMP / RP。
+2. 串口看到 Zephyr boot banner。
+3. 串口看到 Hello World! bk7258_evb/bk7258。
+4. 不再看到 HELPER。
+5. main.c 不再直接写 UART1 FIFO。
+6. zephyr.map 中 bk_uart1_putc / bk_uart1_puts 消失。
+7. UART driver / DTS / Kconfig / CMake / bootloader 均未引入新变量。
+```
+
+#### 本阶段失败排查重点
+
+| 现象 | 优先判断 |
+|---|---|
+| 仍看到 `HELPER` | 烧的不是新 app，或 helper 没删干净 |
+| 有 `RP`，无 boot banner | UART console hook 或 driver device 初始化失败 |
+| 有 boot banner，无 hello_world | app main 未执行或 sample 内容异常 |
+| 卡在 `uart_bk7258_poll_out` | TX FIFO full 判断、UART clock 或 FIFO 状态问题 |
+| `BL/APP?/BAD` | app header / CRC-expanded / 烧录 offset 问题 |
+
+本阶段文档：
+
+```text
+docs/15-uart-console-driver.md
+```
+
+---
+
+### H.16 后续历史阶段占位
 
 建议后续阶段如下：
 
 ```text
-阶段 9.6  文件级/J-Link 复核 UART console 产物
-阶段 9.7  移除 main.c helper，验证纯 printk hello_world
 阶段 9.8  RX polling / UART IRQ 前置学习
 阶段 9.9  UART IRQ / console input / shell
 阶段 9.10 Kconfig / devicetree / pinctrl / clock_control 正式化
